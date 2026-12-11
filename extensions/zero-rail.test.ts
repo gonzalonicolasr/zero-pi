@@ -1,0 +1,618 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import register, {
+  DEFAULT_RAIL_WIDTH,
+  MIN_TERMINAL_WIDTH,
+  RAIL_ROOT_MARKER,
+  applySubagentBusEvent,
+  createRailState,
+  createUsageTracker,
+  finishActivePhase,
+  formatDuration,
+  formatTokens,
+  formatUsd,
+  isForgeInput,
+  markPhaseActive,
+  phaseFromSubagentArgs,
+  readRailConfig,
+  renderRail,
+  resolveInitialEnabled,
+  shortModel,
+  subagentNameFromArgs,
+  toolLabel,
+  upsertSubagent,
+  upsertTool,
+  writeRailConfig,
+  type ComponentLike,
+  type HStackEntry,
+  type PiTuiRuntime,
+  type RailTheme,
+  type ViewportTUILike,
+} from "./zero-rail.ts";
+import { stripAnsi, visibleWidth } from "./zero-tui-layout.ts";
+
+class FakeHStack implements ComponentLike {
+  entries: HStackEntry[];
+  constructor(entries: HStackEntry[]) {
+    this.entries = entries;
+  }
+  render(width: number): readonly string[] {
+    return this.entries.flatMap((entry) => entry.component.render(width));
+  }
+  invalidate(): void {
+    for (const entry of this.entries) entry.component.invalidate();
+  }
+}
+
+interface FakeHarness {
+  handlers: Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>;
+  commands: Map<string, (args: string, ctx: unknown) => Promise<void> | void>;
+  busListeners: Map<string, Array<(data: unknown) => void>>;
+  emitBus: (event: string, data: unknown) => void;
+  originalRoot: ComponentLike;
+  tui: ViewportTUILike & { isViewport: boolean; renderRequests: number; layoutHistory: Array<ComponentLike | undefined> };
+  notifications: Array<{ message: string; level?: string }>;
+  widgets: Map<string, unknown>;
+  themeCalls: Array<{ role: string; text: string }>;
+  ctx: {
+    mode: string;
+    cwd: string;
+    model: { id: string; provider: string; contextWindow: number };
+    thinkingLevel: string;
+    sessionManager: { getEntries: () => unknown[]; getSessionId: () => string };
+    getContextUsage: () => { tokens: number; contextWindow: number };
+    ui: {
+      theme: RailTheme;
+      setWidget: (key: string, content: unknown) => void;
+      notify: (message: string, level?: string) => void;
+    };
+  };
+  runtime: PiTuiRuntime;
+  configPath: string;
+  cleanup: () => void;
+  advanceClock: (ms: number) => void;
+  setEntries: (entries: unknown[]) => void;
+  setBranch: (branch: string | undefined) => void;
+}
+
+function createHarness(opts: {
+  isViewport?: boolean;
+  columns?: number;
+  rows?: number;
+  mode?: string;
+  env?: NodeJS.ProcessEnv;
+  branch?: string;
+} = {}): FakeHarness {
+  const dir = mkdtempSync(join(tmpdir(), "zero-rail-test-"));
+  const configPath = join(dir, "zero-rail.json");
+  let clock = 1_000_000;
+  let entries: unknown[] = [];
+  let branch: string | undefined = opts.branch ?? "orq/pi-barra-derecha";
+
+  const originalRoot: ComponentLike = {
+    render: (w) => [`root:${w}`],
+    invalidate() {},
+  };
+
+  const tui = {
+    isViewport: opts.isViewport ?? true,
+    layoutRoot: originalRoot as ComponentLike | undefined,
+    terminal: { columns: opts.columns ?? 140, rows: opts.rows ?? 32 },
+    renderRequests: 0,
+    layoutHistory: [] as Array<ComponentLike | undefined>,
+    setLayoutRoot(component: ComponentLike | undefined) {
+      this.layoutRoot = component;
+      this.layoutHistory.push(component);
+    },
+    requestRender() {
+      this.renderRequests += 1;
+    },
+  };
+
+  const runtime: PiTuiRuntime = {
+    HStack: FakeHStack as unknown as PiTuiRuntime["HStack"],
+    isViewportTUI: (candidate): candidate is ViewportTUILike =>
+      Boolean(candidate && (candidate as { isViewport?: boolean }).isViewport === true),
+  };
+
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+  const commands = new Map<string, (args: string, ctx: unknown) => Promise<void> | void>();
+  const busListeners = new Map<string, Array<(data: unknown) => void>>();
+  const notifications: Array<{ message: string; level?: string }> = [];
+  const widgets = new Map<string, unknown>();
+  const themeCalls: Array<{ role: string; text: string }> = [];
+
+  const theme: RailTheme = {
+    fg(role, text) {
+      themeCalls.push({ role, text });
+      return `\x1b[36m${text}\x1b[0m`;
+    },
+    bold(text) {
+      return `\x1b[1m${text}\x1b[0m`;
+    },
+  };
+
+  const ctx = {
+    mode: opts.mode ?? "tui",
+    cwd: dir,
+    model: { id: "anthropic/claude-opus-4-7", provider: "anthropic", contextWindow: 200_000 },
+    thinkingLevel: "high",
+    sessionManager: {
+      getEntries: () => entries,
+      getSessionId: () => "sess-1",
+    },
+    getContextUsage: () => ({ tokens: 50_000, contextWindow: 200_000 }),
+    ui: {
+      theme,
+      setWidget(key: string, content: unknown) {
+        if (content === undefined) {
+          widgets.delete(key);
+          return;
+        }
+        widgets.set(key, content);
+        if (typeof content === "function") {
+          (content as (t: unknown, th: RailTheme) => ComponentLike)(tui, theme);
+        }
+      },
+      notify(message: string, level?: string) {
+        notifications.push({ message, level });
+      },
+    },
+  };
+
+  const pi = {
+    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) {
+      handlers.set(event, handler);
+    },
+    registerCommand(name: string, def: { description: string; handler: (args: string, ctx: unknown) => Promise<void> | void }) {
+      commands.set(name, def.handler);
+    },
+    getThinkingLevel() {
+      return ctx.thinkingLevel;
+    },
+    events: {
+      on(event: string, handler: (data: unknown) => void) {
+        const list = busListeners.get(event) ?? [];
+        list.push(handler);
+        busListeners.set(event, list);
+        return () => {
+          const cur = busListeners.get(event);
+          if (!cur) return;
+          const idx = cur.indexOf(handler);
+          if (idx >= 0) cur.splice(idx, 1);
+        };
+      },
+    },
+  };
+
+  register(pi as never, {
+    tuiRuntime: runtime,
+    configPath,
+    env: opts.env ?? {},
+    now: () => clock,
+    readGitBranch: async () => branch,
+  });
+
+  return {
+    handlers,
+    commands,
+    busListeners,
+    emitBus(event: string, data: unknown) {
+      for (const fn of busListeners.get(event) ?? []) fn(data);
+    },
+    originalRoot,
+    tui,
+    notifications,
+    widgets,
+    themeCalls,
+    ctx,
+    runtime,
+    configPath,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    advanceClock: (ms: number) => {
+      clock += ms;
+    },
+    setEntries: (next: unknown[]) => {
+      entries = next;
+    },
+    setBranch: (next: string | undefined) => {
+      branch = next;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Formatting & pure helpers
+// ---------------------------------------------------------------------------
+
+test("format helpers format tokens, usd, duration, and short model ids", () => {
+  assert.equal(formatTokens(420), "420");
+  assert.equal(formatTokens(12_400), "12.4K");
+  assert.equal(formatTokens(1_500_000), "1.5M");
+  assert.equal(formatUsd(0), "$0.00");
+  assert.equal(formatUsd(0.0042), "$0.0042");
+  assert.equal(formatUsd(0.245), "$0.245");
+  assert.equal(formatUsd(12.345), "$12.35");
+  assert.equal(formatDuration(4500), "4s");
+  assert.equal(formatDuration(65_000), "1m5s");
+  assert.equal(formatDuration(3_660_000), "1h1m");
+  assert.equal(shortModel("anthropic/claude-opus-4-7"), "claude-opus-4-7");
+  assert.equal(shortModel("gemini-4-neon"), "gemini-4-neon");
+});
+
+test("isForgeInput and phaseFromSubagentArgs parse SDD signals and agent layouts", () => {
+  assert.equal(isForgeInput("/forge barra derecha"), true);
+  assert.equal(isForgeInput("hacelo con sdd"), true);
+  assert.equal(isForgeInput("explicame este archivo"), false);
+
+  assert.equal(phaseFromSubagentArgs({ agent: "zero-explore" }), "explore");
+  assert.equal(phaseFromSubagentArgs({ agent: "pkg.zero-veredicto" }), "veredicto");
+  assert.equal(phaseFromSubagentArgs({ chain: [{ agent: "zero-plan" }] }), "plan");
+  assert.equal(phaseFromSubagentArgs({ tasks: [{ parallel: [{ agent: "zero-build" }] }] }), "build");
+  assert.equal(phaseFromSubagentArgs({ workflow: ".sdd/foo/workflows/analyze-1.js" }), "analyze");
+  assert.equal(phaseFromSubagentArgs({ agent: "worker" }), undefined);
+
+  assert.equal(subagentNameFromArgs({ agent: "zero-build" }), "zero-build");
+  assert.equal(subagentNameFromArgs({ tasks: [{ agent: "a" }, { agent: "b" }] }), "a+1");
+  assert.equal(subagentNameFromArgs({ workflow: "/tmp/explore-step.js" }), "explore-step");
+});
+
+test("toolLabel formats bash, read, edit, subagent, and mcp tool calls", () => {
+  assert.equal(toolLabel("bash", { command: "npm test -- --watch" }), "bash npm test");
+  assert.equal(toolLabel("read", { path: "/repo/extensions/zero-rail.ts" }), "read zero-rail.ts");
+  assert.equal(toolLabel("edit", { path: "/repo/package.json" }), "edit package.json");
+  assert.equal(toolLabel("subagent", { agent: "zero-plan" }), "subagent zero-plan");
+  assert.equal(toolLabel("mcp__cortex__memoria_search", {}), "cortex:memoria_search");
+});
+
+test("createUsageTracker sums assistant, usage, compaction, and branch_summary entries incrementally", () => {
+  const tracker = createUsageTracker();
+  const entries: unknown[] = [
+    { type: "message", message: { role: "user" } },
+    { type: "message", message: { role: "assistant", usage: { input: 1000, output: 200, cost: { total: 0.015 } } } },
+    { type: "usage", usage: { input: 500, output: 0, cost: { total: 0.005 } } },
+    { type: "compaction", usage: { input: 300, output: 100, cost: 0.002 } },
+  ];
+  const sm = { getEntries: () => entries, getSessionId: () => "s1" };
+  const first = tracker.usage(sm as never);
+  assert.equal(first.input, 1800);
+  assert.equal(first.output, 300);
+  assert.equal(first.costUsd, 0.022);
+
+  entries.push({ type: "branch_summary", usage: { input: 200, output: 50, cost: { input: 0.001, output: 0.002 } } });
+  const second = tracker.usage(sm as never);
+  assert.equal(second.input, 2000);
+  assert.equal(second.output, 350);
+  assert.equal(second.costUsd, 0.025);
+});
+
+// ---------------------------------------------------------------------------
+// Rendering across widths, heights, themes, and state
+// ---------------------------------------------------------------------------
+
+test("renderRail fits every width cleanly and draws a continuous left border", () => {
+  const state = createRailState();
+  state.model = "claude-opus-4-7-very-long-identifier";
+  state.thinkingLevel = "high";
+  state.ctxTokens = 64_200;
+  state.ctxWindow = 200_000;
+  state.ctxPercent = 32.1;
+  state.tokensIn = 128_000;
+  state.tokensOut = 9_400;
+  state.costUsd = 0.42;
+  state.branch = "feat/barra-lateral-muy-larga";
+  markPhaseActive(state, "build");
+  upsertSubagent(state, { id: "s1", agent: "zero-build", status: "running", startedAt: 10_000 });
+  upsertSubagent(state, { id: "s2", agent: "zero-explore", status: "done", startedAt: 2_000, endedAt: 8_000 });
+  upsertTool(state, { id: "t1", name: "bash", label: "bash npm test -- --grep rail", state: "running" });
+  upsertTool(state, { id: "t2", name: "read", label: "read zero-rail.ts", state: "ok" });
+
+  const theme: RailTheme = {
+    fg: (_role, text) => `\x1b[35m${text}\x1b[0m`,
+    bold: (text) => `\x1b[1m${text}\x1b[0m`,
+  };
+
+  for (const width of [20, 26, 30, DEFAULT_RAIL_WIDTH, 42]) {
+    const lines = renderRail(state, width, { theme, rows: 30, now: 22_000 });
+    assert.equal(lines.length, 30, `altura fija para width=${width}`);
+    for (const line of lines) {
+      assert.equal(visibleWidth(line), width, `width=${width}: línea midió ${visibleWidth(line)}`);
+      assert.ok(stripAnsi(line).startsWith("│"), `falta divisor izquierdo: ${JSON.stringify(stripAnsi(line))}`);
+    }
+  }
+
+  const plain = stripAnsi(renderRail(state, DEFAULT_RAIL_WIDTH, { theme, now: 22_000 }).join("\n"));
+  assert.match(plain, /ZERO rail/);
+  assert.match(plain, /SESIÓN/);
+  assert.match(plain, /high/);
+  assert.match(plain, /32%/);
+  assert.match(plain, /\$0\.42/);
+  assert.match(plain, /FORGE/);
+  assert.match(plain, /▸ build/);
+  assert.match(plain, /SUBAGENTES \(1\)/);
+  assert.match(plain, /zero-build/);
+  assert.match(plain, /12s/);
+  assert.match(plain, /TOOLS/);
+  assert.match(plain, /read zero-rail\.ts/);
+  assert.match(plain, /GIT/);
+});
+
+test("renderRail omits FORGE block when inactive and degrades safely on tiny widths and short heights", () => {
+  const state = createRailState();
+  state.model = "gemini-4-neon";
+  const plain = stripAnsi(renderRail(state, DEFAULT_RAIL_WIDTH).join("\n"));
+  assert.doesNotMatch(plain, /FORGE/);
+  assert.match(plain, /gemini-4-neon/);
+
+  for (const width of [0, 1, 4, 10]) {
+    const lines = renderRail(state, width);
+    for (const line of lines) {
+      assert.ok(visibleWidth(line) <= Math.max(0, width));
+    }
+  }
+
+  const shortLines = renderRail(state, DEFAULT_RAIL_WIDTH, { rows: 6 });
+  assert.equal(shortLines.length, 6);
+});
+
+// ---------------------------------------------------------------------------
+// Config persistence & Herdr option
+// ---------------------------------------------------------------------------
+
+test("config read/write persists preferences and resolveInitialEnabled honors env and Herdr option", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-rail-cfg-"));
+  const path = join(dir, "zero-rail.json");
+  try {
+    assert.deepEqual(readRailConfig(path), { enabled: true, autoOffInHerdr: false });
+    assert.equal(writeRailConfig({ enabled: false, autoOffInHerdr: true }, path), true);
+    assert.deepEqual(readRailConfig(path), { enabled: false, autoOffInHerdr: true });
+
+    assert.equal(resolveInitialEnabled({ enabled: true, autoOffInHerdr: false }, {}), true);
+    assert.equal(resolveInitialEnabled({ enabled: false, autoOffInHerdr: false }, {}), false);
+    assert.equal(resolveInitialEnabled({ enabled: false, autoOffInHerdr: false }, { ZERO_RAIL: "on" }), true);
+    assert.equal(resolveInitialEnabled({ enabled: true, autoOffInHerdr: false }, { ZERO_RAIL: "off" }), false);
+    assert.equal(
+      resolveInitialEnabled({ enabled: true, autoOffInHerdr: true }, { HERDR_PANE_ID: "p123" }),
+      false,
+      "apaga en Herdr cuando autoOffInHerdr está activo",
+    );
+    assert.equal(
+      resolveInitialEnabled({ enabled: true, autoOffInHerdr: false }, { HERDR_PANE_ID: "p123" }),
+      true,
+      "no apaga en Herdr si la opción está desactivada",
+    );
+    assert.equal(
+      resolveInitialEnabled({ enabled: true, autoOffInHerdr: false }, { HERDR_PANE_ID: "p123", ZERO_RAIL_HERDR_AUTO_OFF: "1" }),
+      false,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Lifecycle: mount in HStack, narrow auto-hide, non-fullscreen, restore, reload
+// ---------------------------------------------------------------------------
+
+test("session_start wraps layoutRoot in HStack, hides below 110 cols, and restores on /rail off and shutdown", async () => {
+  const h = createHarness({ isViewport: true, columns: 140, rows: 28 });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+
+    // Temporary capture widget must be removed immediately.
+    assert.equal(h.widgets.size, 0, "no deja ningún widget fantasma");
+
+    // layoutRoot is now our marked HStack wrapping originalRoot + sidebar.
+    const wrapper = h.tui.layoutRoot as unknown as FakeHStack & Record<symbol, { originalRoot: ComponentLike }>;
+    assert.ok(wrapper instanceof FakeHStack);
+    assert.equal(wrapper[RAIL_ROOT_MARKER]?.originalRoot, h.originalRoot);
+    assert.equal(wrapper.entries.length, 2);
+    assert.equal(wrapper.entries[0].component, h.originalRoot);
+    assert.equal(wrapper.entries[1].basis, DEFAULT_RAIL_WIDTH);
+
+    // Responsive visibility gate: hidden below MIN_TERMINAL_WIDTH, visible at/above it.
+    const visibleFn = wrapper.entries[1].visible!;
+    assert.equal(visibleFn({ width: MIN_TERMINAL_WIDTH - 1, height: 30 }), false);
+    assert.equal(visibleFn({ width: 80, height: 30 }), false);
+    assert.equal(visibleFn({ width: MIN_TERMINAL_WIDTH, height: 30 }), true);
+    assert.equal(visibleFn({ width: 160, height: 30 }), true);
+
+    // Sidebar renders with pi theme and caches identical frames.
+    const sidebar = wrapper.entries[1].component;
+    const frame1 = sidebar.render(DEFAULT_RAIL_WIDTH);
+    const frame2 = sidebar.render(DEFAULT_RAIL_WIDTH);
+    assert.equal(frame1, frame2, "reusa el frame mientras no cambia nada");
+    assert.ok(h.themeCalls.length > 0, "usa colores del tema de pi");
+
+    // Theme invalidation clears cache and forces fresh render.
+    sidebar.invalidate();
+    const frame3 = sidebar.render(DEFAULT_RAIL_WIDTH);
+    assert.notEqual(frame3, frame1);
+
+    // /rail off restores originalRoot and persists enabled=false.
+    await h.commands.get("rail")!("off", h.ctx);
+    assert.equal(h.tui.layoutRoot, h.originalRoot);
+    assert.equal(JSON.parse(readFileSync(h.configPath, "utf8")).enabled, false);
+
+    // /rail on re-mounts and persists enabled=true.
+    await h.commands.get("rail")!("on", h.ctx);
+    assert.ok(h.tui.layoutRoot instanceof FakeHStack);
+    assert.equal(JSON.parse(readFileSync(h.configPath, "utf8")).enabled, true);
+
+    // session_shutdown restores originalRoot cleanly.
+    await h.handlers.get("session_shutdown")!({}, h.ctx);
+    assert.equal(h.tui.layoutRoot, h.originalRoot);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("does not mount when not fullscreen (!isViewportTUI) or outside tui mode", async () => {
+  const nonFullscreen = createHarness({ isViewport: false });
+  try {
+    await nonFullscreen.handlers.get("session_start")!({}, nonFullscreen.ctx);
+    assert.equal(nonFullscreen.tui.layoutRoot, nonFullscreen.originalRoot);
+    assert.equal(nonFullscreen.tui.layoutHistory.length, 0);
+  } finally {
+    nonFullscreen.cleanup();
+  }
+
+  const rpcMode = createHarness({ isViewport: true, mode: "rpc" });
+  try {
+    await rpcMode.handlers.get("session_start")!({}, rpcMode.ctx);
+    assert.equal(rpcMode.tui.layoutRoot, rpcMode.originalRoot);
+    assert.equal(rpcMode.tui.layoutHistory.length, 0);
+  } finally {
+    rpcMode.cleanup();
+  }
+});
+
+test("reloading extension unwraps existing zero-rail HStack instead of nesting", async () => {
+  const h = createHarness({ isViewport: true });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    const firstWrapper = h.tui.layoutRoot as unknown as FakeHStack;
+    assert.ok(firstWrapper instanceof FakeHStack);
+
+    // Simulate a second registration (like /reload) seeing the already-wrapped tui.layoutRoot.
+    const reloadHandlers = new Map<string, (e: unknown, c: unknown) => Promise<void> | void>();
+    register(
+      {
+        on: (ev, fn) => { reloadHandlers.set(ev, fn as never); },
+      },
+      {
+        tuiRuntime: h.runtime,
+        configPath: h.configPath,
+        env: {},
+        readGitBranch: async () => "main",
+      },
+    );
+    await reloadHandlers.get("session_start")!({}, h.ctx);
+
+    const secondWrapper = h.tui.layoutRoot as unknown as FakeHStack;
+    assert.ok(secondWrapper instanceof FakeHStack);
+    assert.equal(secondWrapper.entries[0].component, h.originalRoot, "no anida dos HStack");
+
+    await reloadHandlers.get("session_shutdown")!({}, h.ctx);
+    assert.equal(h.tui.layoutRoot, h.originalRoot);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("events update model, thinking, usage, forge phases, subagents, tools, and git branch", async () => {
+  const h = createHarness({ isViewport: true, columns: 150, rows: 30, branch: "feat/rail" });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    // Let async git branch resolve.
+    await new Promise((r) => setImmediate(r));
+
+    const wrapper = h.tui.layoutRoot as unknown as FakeHStack;
+    const sidebar = wrapper.entries[1].component;
+
+    // Model + thinking + message usage update.
+    h.ctx.model = { id: "google/gemini-4-neon", provider: "google-ai-ultra", contextWindow: 1_000_000 };
+    h.handlers.get("model_select")!({}, h.ctx);
+    h.ctx.thinkingLevel = "medium";
+    h.handlers.get("thinking_level_select")!({ level: "medium" }, h.ctx);
+    h.setEntries([
+      { type: "message", message: { role: "assistant", usage: { input: 25_000, output: 1_500, cost: { total: 0.12 } } } },
+    ]);
+    h.handlers.get("message_end")!({}, h.ctx);
+
+    // /forge input + async subagent lifecycle (tool launch + bus started + tool end + bus complete).
+    h.handlers.get("input")!({ text: "/forge barra lateral" }, h.ctx);
+    h.handlers.get("tool_execution_start")!(
+      { toolCallId: "tc-1", toolName: "subagent", args: { agent: "zero-build" } },
+      h.ctx,
+    );
+    h.advanceClock(500);
+    h.emitBus("subagent:async-started", { id: "run-99", agent: "zero-build" });
+    h.handlers.get("tool_execution_end")!(
+      { toolCallId: "tc-1", toolName: "subagent", isError: false },
+      h.ctx,
+    );
+    h.advanceClock(9_500);
+
+    // While async subagent is still running, phase stays active and subagent is NOT duplicated.
+    const duringText = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(duringText, /gemini-4-neon/);
+    assert.match(duringText, /medium/);
+    assert.match(duringText, /\$0\.12/);
+    assert.match(duringText, /feat\/rail/);
+    assert.match(duringText, /FORGE/);
+    assert.match(duringText, /▸ build/);
+    assert.match(duringText, /SUBAGENTES \(1\)/);
+    assert.match(duringText, /zero-build.*run 10s/);
+
+    // Complete async subagent via bus.
+    h.advanceClock(5_000);
+    h.emitBus("subagent:async-complete", { runId: "run-99", agent: "zero-build", status: "completed" });
+    const afterText = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(afterText, /✓ build/);
+    assert.match(afterText, /zero-build.*ok 15s/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("narrow terminal suppresses requestRender calls while hidden", async () => {
+  const h = createHarness({ isViewport: true, columns: 90, rows: 24 });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    const before = h.tui.renderRequests;
+    h.handlers.get("tool_execution_start")!(
+      { toolCallId: "t1", toolName: "read", args: { path: "README.md" } },
+      h.ctx,
+    );
+    assert.equal(h.tui.renderRequests, before, "no pide repintar mientras está oculta por ancho");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("applySubagentBusEvent handles child-status and task:subagent:lifecycle events", () => {
+  const state = createRailState();
+  assert.equal(
+    applySubagentBusEvent(state, "task:subagent:lifecycle", { id: "fg-1", status: "started", agent: "zero-explore" }, 1000),
+    true,
+  );
+  assert.equal(state.phases.explore, "active");
+  assert.equal(state.subagents[0].status, "running");
+
+  assert.equal(
+    applySubagentBusEvent(state, "task:subagent:lifecycle", { id: "fg-1", status: "failed", agent: "zero-explore" }, 6000),
+    true,
+  );
+  assert.equal(state.phases.explore, "error");
+  assert.equal(state.subagents[0].status, "error");
+  assert.equal(state.subagents[0].endedAt, 6000);
+
+  assert.equal(
+    applySubagentBusEvent(state, "subagent:child-status", { childId: "c1", status: "started", agent: "worker", ts: 7000 }, 7000),
+    true,
+  );
+  assert.equal(
+    applySubagentBusEvent(state, "subagent:child-status", { childId: "c1", status: "stopping", agent: "worker" }, 9000),
+    true,
+  );
+  assert.equal(state.subagents.find((s) => s.id === "c1")?.status, "stopping");
+});
+
+test("/rail herdr on persists autoOffInHerdr and immediately hides rail when HERDR_PANE_ID is set", async () => {
+  const h = createHarness({ isViewport: true, env: { HERDR_PANE_ID: "p-herdr-1" } });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    assert.ok(h.tui.layoutRoot instanceof FakeHStack);
+
+    await h.commands.get("rail")!("herdr on", h.ctx);
+    assert.equal(h.tui.layoutRoot, h.originalRoot);
+    assert.equal(JSON.parse(readFileSync(h.configPath, "utf8")).autoOffInHerdr, true);
+  } finally {
+    h.cleanup();
+  }
+});
