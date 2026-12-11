@@ -6,6 +6,7 @@
 | ---- | ----- | ------------- |
 | `~/.pi/zero.json` | user | Per-phase `models`, `providers`, `thinking`, `autotune` mode, `autotuneBudget`, `profiles`, `activeProfile`. |
 | `~/.pi/zero-runs.jsonl` | user | Run-metrics log that autotune reads. |
+| `~/.pi/agent/zero-rail.json` | user | Right rail preferences (`enabled`, `autoOffInHerdr`); respects `PI_CODING_AGENT_DIR`. |
 | `.sdd/config.json` | project | Git and TDD settings (below). |
 | `.sdd/<slug>/` | project | One run's artifacts. |
 
@@ -58,6 +59,8 @@ Per-project settings. Every key is optional; these are the defaults:
 | `ZERO_HUD_PRESET` | Startup preset of the footer HUD: `compact` (default), `minimal`, `full`, `ascii`, `off`. |
 | `ZERO_HEADER=off` | Disable the startup banner. |
 | `ZERO_RESUME=off` | Disable the conversation-resume note (`.pi/zero-resume.md`). `0` also works. |
+| `ZERO_RAIL=on\|off` | Override the saved right rail state for one pi launch. |
+| `ZERO_RAIL_HERDR_AUTO_OFF=1` | Start the right rail turned off when `HERDR_PANE_ID` is set. |
 
 ## After changing things
 

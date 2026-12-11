@@ -25,6 +25,7 @@ Everything zero-pi adds besides the `/forge` pipeline itself.
 | **Pretty input box** | OMP-style prompt chrome with rounded corners, side borders, ZERO chips, and compact keyboard hints. |
 | **Pretty code fences** | Markdown code blocks render as bordered panels with language badges instead of raw ```` ```txt ```` / ```` ```json ```` fence lines. |
 | **Live activity panel** | Shows `/forge` phase progress and recent tool cards above the prompt while work is running. |
+| **Right rail** | Native 34-column right sidebar for pi 1.9.1 fullscreen (`HStack`): model, thinking level, context, cost, `/forge` phases, active subagents with duration, recent tools, and git branch. Auto-hides below 110 cols; toggle with `/rail on\|off`. |
 | **Working-phrase ticker** | Swaps pi's static `Working...` / `Procesando...` for a large pool of context-aware Spanish/ZERO/SDD phrases + spinner. |
 | **Conversation resume** | Writes `.pi/zero-resume.md` on exit — the restore command + a conversation tail. `/zero-resume` writes it now. |
 | **Windows tree-kill** | Aborting a turn kills the whole process tree — no orphaned `claude`. |
@@ -40,6 +41,7 @@ different part of pi's TUI:
 | ------- | ---- | ---------------- | ------- |
 | **ZERO HUD** | `extensions/zero-hud.ts` | Footer/status line at the bottom | Persistent model/tokens/cost/diff/context/branch telemetry. |
 | **Activity panel** | `extensions/zero-activity-panel.ts` | Widget above the prompt while work is running | Live `/forge` phase progress plus recent tool cards. |
+| **Right rail** | `extensions/zero-rail.ts` | Native 34-col right column in fullscreen (`≥110` cols) | Persistent session telemetry (model, thinking, context, cost), `/forge` phases, subagents with duration, recent tools, and git branch. |
 | **Tool cards** | `extensions/zero-pretty-tool-cards.ts` | Each tool execution/result in chat | ZERO-styled bordered cards with status glyphs, title metadata, and padded content. |
 | **Prompt box** | `extensions/zero-pretty-input-box.ts` | The input/editor box | OMP-like rounded box with ZERO chips and key hints. |
 | **Code fences** | `extensions/zero-pretty-code-fences.ts` | Markdown code blocks in chat | Bordered panels with language badges instead of raw fence lines. |

@@ -112,7 +112,7 @@ zero-pi ships no ready-made profiles; you create them. More:
 | `/zero-rounds [status\|record\|reset]` | Build/veredicto round ledger. |
 | `/zero-branch`, `/zero-issue`, `/zero-pr`, `/zero-git-validate` `<slug>` | Git branch, GitHub issue and PR for a run. |
 | `/zero-sync`, `/zero-diff`, `/zero-archive` `<slug>` | Merge a run's spec into `.sdd/specs/` and archive it. |
-| `/zero-hud`, `/zero-theme` | Footer preset and theme. |
+| `/zero-hud`, `/zero-theme`, `/rail` | Footer preset, theme, and native right sidebar. |
 | `/zero-resume` | Write the session handoff note now. |
 
 All flags and arguments: [docs/commands.md](./docs/commands.md).
@@ -153,7 +153,7 @@ Full reference: [docs/configuration.md](./docs/configuration.md).
 - [docs/configuration.md](./docs/configuration.md): config files and environment variables.
 - [docs/commands.md](./docs/commands.md): every command with its flags.
 - [docs/git-pr-issues.md](./docs/git-pr-issues.md): branch, issue, PR, archive, spec deltas.
-- [docs/features.md](./docs/features.md): everything else it adds, HUD, activity panel, themes.
+- [docs/features.md](./docs/features.md): everything else it adds, HUD, activity panel, right rail, themes.
 - [docs/token-efficiency.md](./docs/token-efficiency.md): cost accounting and token limits.
 - [docs/forge-contract.md](./docs/forge-contract.md): `.sdd/<slug>/` contract shared with the Claude Code forge mod.
 - [docs/related-projects.md](./docs/related-projects.md): zero or NODD, the `zero` CLI.

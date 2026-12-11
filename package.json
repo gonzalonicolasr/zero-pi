@@ -1,6 +1,6 @@
 {
   "name": "@gonrocca/zero-pi",
-  "version": "0.1.93",
+  "version": "0.1.94",
   "description": "zero-pi — an installable layer for pi (pi.dev): the zero spec-driven development workflow (clarify → explore → plan → analyze → build → veredicto) with automatic clarify/analyze gates, per-phase model autotune, and token-efficient batched builds. Adds capability to pi without modifying pi.",
   "type": "module",
   "keywords": [
@@ -31,6 +31,7 @@
       "./extensions/zero-pretty-input-box.ts",
       "./extensions/zero-pretty-tool-cards.ts",
       "./extensions/zero-activity-panel.ts",
+      "./extensions/zero-rail.ts",
       "./extensions/working-phrases.ts",
       "./extensions/win-tree-kill.ts",
       "./extensions/sdd-agents.ts",
@@ -72,6 +73,7 @@
     "extensions/zero-pretty-input-box.ts",
     "extensions/zero-pretty-tool-cards.ts",
     "extensions/zero-activity-panel.ts",
+    "extensions/zero-rail.ts",
     "extensions/zero-statusline.ts",
     "extensions/working-phrases.ts",
     "extensions/win-tree-kill.ts",

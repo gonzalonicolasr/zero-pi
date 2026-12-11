@@ -5,6 +5,25 @@ All notable changes to `@gonrocca/zero-pi` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); the package
 uses [semantic versioning](https://semver.org/).
 
+## [0.1.94] - 2026-12-11
+
+### Added — barra lateral derecha nativa (`zero-rail`)
+
+Extensión `extensions/zero-rail.ts` para `pi 1.9.1` en modo fullscreen: envuelve
+el layout raíz en un `HStack` vía `tui.setLayoutRoot()`, sin interceptar
+`terminal.write` ni `process.stdout` y sin titileo.
+
+- Muestra en 34 columnas (con los colores del tema activo de pi): modelo,
+  thinking level, contexto usado, costo de la sesión, rama de git del cwd,
+  fases de `/forge` cuando hay una corrida activa, subagentes con estado y
+  duración, y las últimas tools.
+- Se oculta automáticamente en terminales de menos de 110 columnas o fuera de
+  fullscreen (`!isViewportTUI`), y restaura el layout original al apagarse o en
+  `session_shutdown`.
+- `/rail on|off|toggle` persiste la preferencia en `zero-rail.json` (respetando
+  `PI_CODING_AGENT_DIR`), y `/rail herdr on|off` permite arrancarla apagada
+  cuando `HERDR_PANE_ID` está definido para no duplicar NERV.
+
 ## [0.1.93] - 2026-11-13
 
 ### Added — `/forge` recibe las reglas del orquestador
