@@ -10,9 +10,20 @@
 // zero-pi's own `zero-activity-panel.ts` / `zero-hud.ts` state patterns.
 
 import { exec } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import { padToWidth, setWidthFns, truncateToWidth, visibleWidth } from "./zero-tui-layout.ts";
@@ -179,6 +190,7 @@ export interface RegisterOptions {
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   readGitBranch?: (cwd: string | undefined) => Promise<string | undefined>;
+  subagentTickMs?: number;
 }
 
 const DEFAULT_CONFIG: RailConfig = {
@@ -216,14 +228,41 @@ export function readRailConfig(path: string = railConfigPath()): RailConfig {
   }
 }
 
-export function writeRailConfig(config: RailConfig, path: string = railConfigPath()): boolean {
+function resolveConfigTarget(path: string): string {
   try {
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+    return realpathSync(path);
+  } catch {
+    // Absent, or a dangling symlink whose target does not exist yet.
+  }
+  try {
+    if (lstatSync(path).isSymbolicLink()) return resolve(dirname(path), readlinkSync(path));
+  } catch {
+    // Not there at all: create it at the usual path.
+  }
+  return path;
+}
+
+export function writeRailConfig(config: RailConfig, path: string = railConfigPath()): boolean {
+  const target = resolveConfigTarget(path);
+  let mode: number | null = null;
+  try {
+    mode = statSync(target).mode & 0o7777;
+  } catch {
+    // New file: default permissions.
+  }
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    mkdirSync(dirname(target), { recursive: true });
     writeFileSync(tmp, `${JSON.stringify({ enabled: config.enabled, autoOffInHerdr: config.autoOffInHerdr }, null, 2)}\n`, "utf8");
-    renameSync(tmp, path);
+    if (mode !== null) chmodSync(tmp, mode);
+    renameSync(tmp, target);
     return true;
   } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Ignore cleanup failure.
+    }
     return false;
   }
 }
@@ -878,6 +917,10 @@ function unwrapOriginalRoot(root: ComponentLike | undefined): ComponentLike | un
   return cursor;
 }
 
+function hasRunningSubagent(state: RailState): boolean {
+  return state.subagents.some((s) => s.status === "running" || s.status === "stopping");
+}
+
 export default function register(pi?: PiAPI, options: RegisterOptions = {}): void {
   if (!pi || typeof pi.on !== "function") return;
 
@@ -885,6 +928,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
   const configPath = options.configPath ?? railConfigPath(env);
   const now = options.now ?? (() => Date.now());
   const readGitBranch = options.readGitBranch ?? defaultReadGitBranch;
+  const subagentTickMs = typeof options.subagentTickMs === "number" && options.subagentTickMs > 0 ? options.subagentTickMs : 1000;
 
   const state = createRailState();
   const usageTracker = createUsageTracker();
@@ -913,22 +957,33 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
   let mounted = false;
   let gitInFlight = false;
   let stateVersion = 0;
+  let subagentTimer: ReturnType<typeof setInterval> | undefined;
 
-  let cache: { width: number; rows: number | undefined; version: number; lines: string[] } | undefined;
+  let cache:
+    | { width: number; rows: number | undefined; version: number; secBucket: number | undefined; lines: string[] }
+    | undefined;
 
   const sidebarComponent: ComponentLike = {
     render(width: number): readonly string[] {
       const rows = capturedTui?.terminal?.rows;
-      if (cache && cache.width === width && cache.rows === rows && cache.version === stateVersion) {
+      const currentNow = now();
+      const secBucket = hasRunningSubagent(state) ? Math.floor(currentNow / 1000) : undefined;
+      if (
+        cache &&
+        cache.width === width &&
+        cache.rows === rows &&
+        cache.version === stateVersion &&
+        cache.secBucket === secBucket
+      ) {
         return cache.lines;
       }
       try {
         const lines = renderRail(state, width, {
           theme: activeCtx?.ui?.theme,
           rows,
-          now: now(),
+          now: currentNow,
         });
-        cache = { width, rows, version: stateVersion, lines };
+        cache = { width, rows, version: stateVersion, secBucket, lines };
         return lines;
       } catch {
         return [];
@@ -938,6 +993,13 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       stateVersion += 1;
       cache = undefined;
     },
+  };
+
+  const stopSubagentTicker = (): void => {
+    if (subagentTimer !== undefined) {
+      clearInterval(subagentTimer);
+      subagentTimer = undefined;
+    }
   };
 
   const requestRepaint = (): void => {
@@ -953,8 +1015,23 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     }
   };
 
+  const syncSubagentTicker = (): void => {
+    if (!mounted || !enabled || !hasRunningSubagent(state)) {
+      stopSubagentTicker();
+      return;
+    }
+    if (subagentTimer !== undefined) return;
+    subagentTimer = setInterval(() => {
+      if (!mounted || !enabled || !hasRunningSubagent(state)) {
+        stopSubagentTicker();
+        return;
+      }
+      requestRepaint();
+    }, subagentTickMs);
+    subagentTimer.unref?.();
+  };
+
   const captureTui = (ctx: PiCtx): ViewportTUILike | undefined => {
-    if (capturedTui) return capturedTui;
     if (!runtime || !ctx?.ui?.setWidget) return undefined;
     let found: unknown;
     try {
@@ -969,14 +1046,31 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     } catch {
       return undefined;
     }
-    if (found && runtime.isViewportTUI(found)) {
-      capturedTui = found;
-      return capturedTui;
+    if (!found || !runtime.isViewportTUI(found)) {
+      capturedTui = undefined;
+      originalRoot = undefined;
+      mountedWrapper = undefined;
+      mounted = false;
+      stopSubagentTicker();
+      return undefined;
     }
-    return undefined;
+    if (found !== capturedTui) {
+      capturedTui = found;
+      originalRoot = undefined;
+      mountedWrapper = undefined;
+      mounted = false;
+      stopSubagentTicker();
+    } else if (mounted && mountedWrapper && found.layoutRoot !== mountedWrapper) {
+      mounted = false;
+      mountedWrapper = undefined;
+      stopSubagentTicker();
+    }
+    return capturedTui;
   };
 
-  const unmount = (): void => {
+  const unmount = (ctx?: PiCtx): void => {
+    stopSubagentTicker();
+    if (ctx) captureTui(ctx);
     if (!capturedTui) {
       mounted = false;
       mountedWrapper = undefined;
@@ -984,9 +1078,20 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     }
     try {
       const current = capturedTui.layoutRoot;
-      const target = originalRoot ?? unwrapOriginalRoot(current);
-      if (target && current !== target && (mounted || Boolean((current as MarkedRoot | undefined)?.[RAIL_ROOT_MARKER]))) {
-        capturedTui.setLayoutRoot(target);
+      const isOurRoot =
+        (mountedWrapper !== undefined && current === mountedWrapper) ||
+        Boolean((current as MarkedRoot | undefined)?.[RAIL_ROOT_MARKER]);
+      if (isOurRoot) {
+        const target = originalRoot ?? unwrapOriginalRoot(current);
+        if (target && current !== target) {
+          capturedTui.setLayoutRoot(target);
+        }
+      } else {
+        // Another extension wrapped our HStack; hide our column via `visible`
+        // without replacing the outer wrapper.
+        stateVersion += 1;
+        cache = undefined;
+        capturedTui.requestRender();
       }
     } catch {
       // Ignore shutdown/unmount errors.
@@ -1008,6 +1113,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     originalRoot = baseRoot;
 
     if (mounted && mountedWrapper && tui.layoutRoot === mountedWrapper) {
+      syncSubagentTicker();
       return true;
     }
 
@@ -1018,7 +1124,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
         basis: DEFAULT_RAIL_WIDTH,
         grow: 0,
         shrink: 0,
-        visible: (viewport) => viewport.width >= MIN_TERMINAL_WIDTH,
+        visible: (viewport) => enabled && viewport.width >= MIN_TERMINAL_WIDTH,
       },
     ]);
     (wrapper as MarkedRoot)[RAIL_ROOT_MARKER] = { originalRoot };
@@ -1027,10 +1133,19 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       tui.setLayoutRoot(wrapper);
       mountedWrapper = wrapper;
       mounted = true;
+      syncSubagentTicker();
       return true;
     } catch {
       return false;
     }
+  };
+
+  const ensureMounted = (ctx: PiCtx): void => {
+    if (!enabled) return;
+    if (mounted && capturedTui && mountedWrapper && capturedTui.layoutRoot === mountedWrapper) return;
+    void mount(ctx).then((ok) => {
+      if (ok) requestRepaint();
+    });
   };
 
   const syncMetrics = (ctx: PiCtx): boolean => {
@@ -1121,12 +1236,25 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     for (const eventName of busEvents) {
       const unsub = pi.events.on(eventName, (data) => {
         if (applySubagentBusEvent(state, eventName, data, now())) {
+          syncSubagentTicker();
           requestRepaint();
         }
       });
       if (typeof unsub === "function") unsubscribes.push(unsub);
     }
   }
+
+  const persistWithNotice = (ctx: PiCtx, okMessage: string, okLevel: "info" | "warning" = "info"): void => {
+    const saved = writeRailConfig(config, configPath);
+    if (!saved) {
+      ctx.ui?.notify?.(
+        `${okMessage} No pude guardar la preferencia en ${configPath} (cambio aplicado solo en esta sesión).`,
+        "warning",
+      );
+      return;
+    }
+    ctx.ui?.notify?.(okMessage, okLevel);
+  };
 
   pi.registerCommand?.("rail", {
     description: "Prende o apaga la barra lateral derecha (/rail on|off|toggle|herdr on|off).",
@@ -1138,42 +1266,42 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       if (sub === "on") {
         enabled = true;
         config = { ...config, enabled: true };
-        writeRailConfig(config, configPath);
         syncMetrics(ctx);
         const ok = await mount(ctx);
         requestRepaint();
-        if (ok) {
-          ctx.ui?.notify?.("ZERO rail activada (se oculta automáticamente con menos de 110 cols).", "info");
-        } else {
-          ctx.ui?.notify?.("Preferencia guardada (on), pero ZERO rail requiere modo fullscreen.", "warning");
-        }
+        persistWithNotice(
+          ctx,
+          ok
+            ? "ZERO rail activada (se oculta automáticamente con menos de 110 cols)."
+            : "Preferencia guardada (on), pero ZERO rail requiere modo fullscreen.",
+          ok ? "info" : "warning",
+        );
         return;
       }
 
       if (sub === "off") {
         enabled = false;
         config = { ...config, enabled: false };
-        writeRailConfig(config, configPath);
-        unmount();
-        ctx.ui?.notify?.("ZERO rail desactivada.", "info");
+        unmount(ctx);
+        persistWithNotice(ctx, "ZERO rail desactivada.");
         return;
       }
 
       if (sub === "toggle") {
         enabled = !enabled;
         config = { ...config, enabled };
-        writeRailConfig(config, configPath);
         if (enabled) {
           syncMetrics(ctx);
           const ok = await mount(ctx);
           requestRepaint();
-          ctx.ui?.notify?.(
+          persistWithNotice(
+            ctx,
             ok ? "ZERO rail activada." : "ZERO rail guardada como activa (requiere fullscreen).",
             ok ? "info" : "warning",
           );
         } else {
-          unmount();
-          ctx.ui?.notify?.("ZERO rail desactivada.", "info");
+          unmount(ctx);
+          persistWithNotice(ctx, "ZERO rail desactivada.");
         }
         return;
       }
@@ -1188,23 +1316,35 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           return;
         }
         config = { ...config, autoOffInHerdr: flag };
-        writeRailConfig(config, configPath);
         if (flag && env.HERDR_PANE_ID) {
           enabled = false;
-          unmount();
-          ctx.ui?.notify?.("Auto-apagado en Herdr activado; ZERO rail ocultada en esta sesión.", "info");
+          unmount(ctx);
+          persistWithNotice(ctx, "Auto-apagado en Herdr activado; ZERO rail ocultada en esta sesión.");
+        } else if (!flag && env.HERDR_PANE_ID && config.enabled && !enabled) {
+          enabled = true;
+          syncMetrics(ctx);
+          const ok = await mount(ctx);
+          requestRepaint();
+          persistWithNotice(
+            ctx,
+            ok ? "Auto-apagado en Herdr desactivado; ZERO rail activada." : "Auto-apagado en Herdr: off (requiere fullscreen).",
+            ok ? "info" : "warning",
+          );
         } else {
-          ctx.ui?.notify?.(`Auto-apagado en Herdr: ${flag ? "on" : "off"}.`, "info");
+          persistWithNotice(ctx, `Auto-apagado en Herdr: ${flag ? "on" : "off"}.`);
         }
         return;
       }
 
-      const cols = capturedTui?.terminal?.columns;
+      if (!runtime) runtime = await runtimePromise;
+      const liveTui = captureTui(ctx);
+      const isMountedNow = Boolean(liveTui && mounted && mountedWrapper && liveTui.layoutRoot === mountedWrapper);
+      const cols = liveTui?.terminal?.columns;
       const narrowNote =
         typeof cols === "number" && cols > 0 && cols < MIN_TERMINAL_WIDTH
           ? ` (oculta ahora: ${cols} < ${MIN_TERMINAL_WIDTH} cols)`
           : "";
-      const modeNote = !mounted && enabled ? " (inactiva: requiere fullscreen)" : "";
+      const modeNote = !isMountedNow && enabled ? " (inactiva: requiere fullscreen)" : "";
       ctx.ui?.notify?.(
         `ZERO rail: ${enabled ? "on" : "off"}${narrowNote}${modeNote} · herdr auto-off: ${config.autoOffInHerdr ? "on" : "off"}\nUso: /rail on|off|toggle|herdr on|off`,
         "info",
@@ -1221,7 +1361,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     if (enabled) {
       await mount(ctx);
     } else {
-      unmount();
+      unmount(ctx);
     }
     requestRepaint();
     refreshGit(ctx?.cwd);
@@ -1229,11 +1369,13 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
 
   pi.on("model_select", (_event, ctx) => {
     activeCtx = ctx;
+    ensureMounted(ctx);
     if (syncMetrics(ctx)) requestRepaint();
   });
 
   pi.on("thinking_level_select", (event, ctx) => {
     activeCtx = ctx;
+    ensureMounted(ctx);
     const level = (event as { level?: string })?.level;
     let changed = false;
     if (typeof level === "string" && level !== state.thinkingLevel) {
@@ -1245,6 +1387,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
 
   pi.on("input", (event, ctx) => {
     activeCtx = ctx;
+    ensureMounted(ctx);
     const text = String((event as { text?: unknown })?.text ?? "");
     let changed = false;
     if (isForgeInput(text)) {
@@ -1252,7 +1395,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       state.sddActive = true;
       changed = true;
     } else if (state.sddActive) {
-      const anyRunningSub = state.subagents.some((s) => s.status === "running" || s.status === "stopping");
+      const anyRunningSub = hasRunningSubagent(state);
       const anyActivePhase = PHASES.some((p) => state.phases[p] === "active");
       if (!anyRunningSub && !anyActivePhase) {
         resetPhases(state);
@@ -1264,6 +1407,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
 
   pi.on("tool_execution_start", (event, ctx) => {
     activeCtx = ctx;
+    ensureMounted(ctx);
     const e = event as { toolCallId?: string; toolName?: string; args?: unknown };
     const toolName = e.toolName ?? "tool";
     const id = e.toolCallId ?? `${now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1278,6 +1422,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
         startedAt: now(),
         source: "tool",
       });
+      syncSubagentTicker();
     }
 
     upsertTool(state, {
@@ -1306,6 +1451,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       if (!hasRunningBusSubagent) {
         finishActivePhase(state, failed);
       }
+      syncSubagentTicker();
     }
 
     syncMetrics(ctx);
@@ -1318,25 +1464,36 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
 
   pi.on("message_end", (_event, ctx) => {
     activeCtx = ctx;
+    ensureMounted(ctx);
     if (syncMetrics(ctx)) requestRepaint();
   });
 
   pi.on("agent_end", (_event, ctx) => {
     activeCtx = ctx;
+    ensureMounted(ctx);
     syncMetrics(ctx);
+    syncSubagentTicker();
     requestRepaint();
     refreshGit(ctx?.cwd);
   });
 
   pi.on("session_before_switch", (_event, ctx) => {
     activeCtx = ctx;
+    stopSubagentTicker();
     resetSessionData();
     requestRepaint();
   });
 
-  pi.on("session_shutdown", (_event, ctx) => {
+  pi.on("session_shutdown", (event, ctx) => {
     activeCtx = ctx;
-    unmount();
+    stopSubagentTicker();
+    const reason = (event as { reason?: string } | undefined)?.reason;
+    // Restore original layout on final quit (or unknown reason); keep the
+    // marked HStack across reload/new/resume/fork so the next session_start
+    // replaces it in one step without flashing full-width.
+    if (!reason || reason === "quit") {
+      unmount(ctx);
+    }
     for (const unsub of unsubscribes.splice(0)) {
       try { unsub(); } catch { /* ignore */ }
     }

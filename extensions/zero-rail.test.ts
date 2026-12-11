@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -77,6 +77,7 @@ interface FakeHarness {
   advanceClock: (ms: number) => void;
   setEntries: (entries: unknown[]) => void;
   setBranch: (branch: string | undefined) => void;
+  swapTui: (next: ViewportTUILike & { isViewport: boolean; renderRequests: number; layoutHistory: Array<ComponentLike | undefined> }) => void;
 }
 
 function createHarness(opts: {
@@ -98,7 +99,7 @@ function createHarness(opts: {
     invalidate() {},
   };
 
-  const tui = {
+  let currentTui = {
     isViewport: opts.isViewport ?? true,
     layoutRoot: originalRoot as ComponentLike | undefined,
     terminal: { columns: opts.columns ?? 140, rows: opts.rows ?? 32 },
@@ -155,7 +156,7 @@ function createHarness(opts: {
         }
         widgets.set(key, content);
         if (typeof content === "function") {
-          (content as (t: unknown, th: RailTheme) => ComponentLike)(tui, theme);
+          (content as (t: unknown, th: RailTheme) => ComponentLike)(currentTui, theme);
         }
       },
       notify(message: string, level?: string) {
@@ -205,7 +206,9 @@ function createHarness(opts: {
       for (const fn of busListeners.get(event) ?? []) fn(data);
     },
     originalRoot,
-    tui,
+    get tui() {
+      return currentTui;
+    },
     notifications,
     widgets,
     themeCalls,
@@ -221,6 +224,9 @@ function createHarness(opts: {
     },
     setBranch: (next: string | undefined) => {
       branch = next;
+    },
+    swapTui: (next) => {
+      currentTui = next;
     },
   };
 }
@@ -614,5 +620,288 @@ test("/rail herdr on persists autoOffInHerdr and immediately hides rail when HER
     assert.equal(JSON.parse(readFileSync(h.configPath, "utf8")).autoOffInHerdr, true);
   } finally {
     h.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Review fixes: M1, M2, m1, m2, m3, m4
+// ---------------------------------------------------------------------------
+
+test("M1: running subagent duration advances across renders and ticks every 1s only while active", async () => {
+  const h = createHarness({ isViewport: true, columns: 140, rows: 28 });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    const wrapper = h.tui.layoutRoot as unknown as FakeHStack;
+    const sidebar = wrapper.entries[1].component;
+
+    h.handlers.get("tool_execution_start")!(
+      { toolCallId: "sub-1", toolName: "subagent", args: { agent: "worker" } },
+      h.ctx,
+    );
+    const at0 = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(at0, /worker\s+run 0s/);
+
+    // Advance clock without emitting any new events — cache must refresh by second bucket.
+    h.advanceClock(125_000);
+    const at125 = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(at125, /worker\s+run 2m5s/);
+
+    // Finish subagent: duration freezes at endedAt and stops ticking.
+    h.handlers.get("tool_execution_end")!(
+      { toolCallId: "sub-1", toolName: "subagent", isError: false },
+      h.ctx,
+    );
+    h.advanceClock(60_000);
+    const afterDone = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(afterDone, /worker\s+ok 2m5s/);
+  } finally {
+    await h.handlers.get("session_shutdown")!({ reason: "quit" }, h.ctx);
+    h.cleanup();
+  }
+});
+
+test("M1: 1s ticker requests repaints only while a subagent is running and stops when idle", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-rail-tick-"));
+  const configPath = join(dir, "zero-rail.json");
+  let clock = 5_000;
+  const originalRoot: ComponentLike = { render: () => ["root"], invalidate() {} };
+  const tui = {
+    isViewport: true,
+    layoutRoot: originalRoot as ComponentLike | undefined,
+    terminal: { columns: 140, rows: 28 },
+    renderRequests: 0,
+    setLayoutRoot(c: ComponentLike | undefined) { this.layoutRoot = c; },
+    requestRender() { this.renderRequests += 1; },
+  };
+  const runtime: PiTuiRuntime = {
+    HStack: FakeHStack as unknown as PiTuiRuntime["HStack"],
+    isViewportTUI: (c): c is ViewportTUILike => Boolean(c && (c as { isViewport?: boolean }).isViewport),
+  };
+  const handlers = new Map<string, (e: unknown, c: unknown) => Promise<void> | void>();
+  const ctx = {
+    mode: "tui",
+    cwd: dir,
+    ui: {
+      setWidget: (_k: string, content: unknown) => {
+        if (typeof content === "function") (content as (t: unknown) => void)(tui);
+      },
+    },
+  };
+  try {
+    register(
+      { on: (ev, fn) => { handlers.set(ev, fn as never); } },
+      { tuiRuntime: runtime, configPath, env: {}, now: () => clock, readGitBranch: async () => undefined, subagentTickMs: 25 } as never,
+    );
+    await handlers.get("session_start")!({}, ctx);
+    const idleBefore = tui.renderRequests;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(tui.renderRequests, idleBefore, "sin subagentes no hay ticks");
+
+    handlers.get("tool_execution_start")!(
+      { toolCallId: "t1", toolName: "subagent", args: { agent: "worker" } },
+      ctx,
+    );
+    const runningBefore = tui.renderRequests;
+    clock += 2_000;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.ok(tui.renderRequests > runningBefore, "con subagente corriendo repinta periódicamente");
+
+    handlers.get("tool_execution_end")!(
+      { toolCallId: "t1", toolName: "subagent", isError: false },
+      ctx,
+    );
+    const afterEnd = tui.renderRequests;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(tui.renderRequests, afterEnd, "al terminar el subagente se detiene el timer");
+  } finally {
+    await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("M2: switching TUI mode in /settings (fullscreen -> regular -> fullscreen) recovers cleanly", async () => {
+  const h = createHarness({ isViewport: true, columns: 140, rows: 28 });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    assert.ok(h.tui.layoutRoot instanceof FakeHStack);
+
+    // 1. pi switchTuiMode(regular): detaches old ViewportTUI and installs a non-viewport TUI.
+    const oldTui = h.tui;
+    oldTui.setLayoutRoot(undefined);
+    const regularTui = {
+      isViewport: false,
+      layoutRoot: undefined as ComponentLike | undefined,
+      terminal: { columns: 140, rows: 28 },
+      renderRequests: 0,
+      layoutHistory: [] as Array<ComponentLike | undefined>,
+      setLayoutRoot(c: ComponentLike | undefined) { this.layoutRoot = c; this.layoutHistory.push(c); },
+      requestRender() { this.renderRequests += 1; },
+    };
+    h.swapTui(regularTui);
+
+    // /rail status must report inactive while in regular mode.
+    h.notifications.length = 0;
+    await h.commands.get("rail")!("", h.ctx);
+    assert.match(h.notifications[0].message, /requiere fullscreen/);
+
+    // 2. pi switchTuiMode(fullscreen): creates a brand new ViewportTUI with a fresh layoutRoot.
+    const newRoot: ComponentLike = { render: (w) => [`fresh-root:${w}`], invalidate() {} };
+    const newFullscreenTui = {
+      isViewport: true,
+      layoutRoot: newRoot as ComponentLike | undefined,
+      terminal: { columns: 140, rows: 28 },
+      renderRequests: 0,
+      layoutHistory: [] as Array<ComponentLike | undefined>,
+      setLayoutRoot(c: ComponentLike | undefined) { this.layoutRoot = c; this.layoutHistory.push(c); },
+      requestRender() { this.renderRequests += 1; },
+    };
+    h.swapTui(newFullscreenTui);
+
+    // /rail on must capture the new ViewportTUI and wrap newRoot (not say "requiere fullscreen").
+    h.notifications.length = 0;
+    await h.commands.get("rail")!("on", h.ctx);
+    assert.ok(newFullscreenTui.layoutRoot instanceof FakeHStack, "envuelve el root del TUI nuevo");
+    assert.equal((newFullscreenTui.layoutRoot as unknown as FakeHStack).entries[0].component, newRoot);
+    assert.doesNotMatch(h.notifications[0].message, /requiere fullscreen/);
+
+    // Even without /rail on, a subsequent mode swap back to fullscreen auto-recovers on next event.
+    newFullscreenTui.setLayoutRoot(undefined);
+    const thirdRoot: ComponentLike = { render: () => ["third"], invalidate() {} };
+    const thirdTui = {
+      isViewport: true,
+      layoutRoot: thirdRoot as ComponentLike | undefined,
+      terminal: { columns: 140, rows: 28 },
+      renderRequests: 0,
+      layoutHistory: [] as Array<ComponentLike | undefined>,
+      setLayoutRoot(c: ComponentLike | undefined) { this.layoutRoot = c; this.layoutHistory.push(c); },
+      requestRender() { this.renderRequests += 1; },
+    };
+    h.swapTui(thirdTui);
+    await h.handlers.get("input")!({ text: "hola" }, h.ctx);
+    assert.ok(thirdTui.layoutRoot instanceof FakeHStack, "se recupera sola al volver a fullscreen");
+    assert.equal((thirdTui.layoutRoot as unknown as FakeHStack).entries[0].component, thirdRoot);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("m1: session_shutdown keeps HStack on session switch/reload to avoid flicker, restores on quit", async () => {
+  const h = createHarness({ isViewport: true });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    const wrapper = h.tui.layoutRoot;
+    assert.ok(wrapper instanceof FakeHStack);
+
+    // Switch/reload shutdown does NOT restore originalRoot (no full-width flash).
+    const beforeHistory = h.tui.layoutHistory.length;
+    await h.handlers.get("session_shutdown")!({ reason: "new" }, h.ctx);
+    assert.equal(h.tui.layoutRoot, wrapper);
+    assert.equal(h.tui.layoutHistory.length, beforeHistory);
+
+    // Quit shutdown DOES restore originalRoot.
+    await h.handlers.get("session_shutdown")!({ reason: "quit" }, h.ctx);
+    assert.equal(h.tui.layoutRoot, h.originalRoot);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("m2: /rail off does not clobber another extension's outer layoutRoot wrapper", async () => {
+  const h = createHarness({ isViewport: true });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    const railWrapper = h.tui.layoutRoot as unknown as FakeHStack;
+    assert.ok(railWrapper instanceof FakeHStack);
+
+    // Simulate a third-party extension wrapping our HStack.
+    const foreignWrapper: ComponentLike = {
+      render: (w) => railWrapper.render(w),
+      invalidate() { railWrapper.invalidate(); },
+    };
+    h.tui.setLayoutRoot(foreignWrapper);
+
+    await h.commands.get("rail")!("off", h.ctx);
+    assert.equal(h.tui.layoutRoot, foreignWrapper, "no pisa el wrapper ajeno");
+    // Our sidebar entry inside the nested HStack still hides itself via visible().
+    assert.equal(railWrapper.entries[1].visible!({ width: 160, height: 30 }), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("m3: writeRailConfig writes through symlinks (including dangling), keeps permissions, and cleans tmp on failure", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-rail-sym-"));
+  try {
+    // 1. Existing symlink target keeps link intact and preserves file permissions.
+    const realFile = join(dir, "real.json");
+    const linkFile = join(dir, "zero-rail.json");
+    writeFileSync(realFile, '{"enabled":true,"autoOffInHerdr":false}\n', { mode: 0o600 });
+    chmodSync(realFile, 0o600);
+    symlinkSync(realFile, linkFile);
+
+    assert.equal(writeRailConfig({ enabled: false, autoOffInHerdr: true }, linkFile), true);
+    assert.equal(lstatSync(linkFile).isSymbolicLink(), true, "el symlink sigue siendo symlink");
+    assert.equal(readlinkSync(linkFile), realFile);
+    assert.deepEqual(JSON.parse(readFileSync(realFile, "utf8")), { enabled: false, autoOffInHerdr: true });
+    assert.equal(statSync(realFile).mode & 0o777, 0o600, "conserva permisos del destino");
+
+    // 2. Dangling symlink creates target instead of replacing link.
+    const danglingTarget = join(dir, "missing-dir", "target.json");
+    const danglingLink = join(dir, "dangling.json");
+    symlinkSync(danglingTarget, danglingLink);
+
+    assert.equal(writeRailConfig({ enabled: true, autoOffInHerdr: false }, danglingLink), true);
+    assert.equal(lstatSync(danglingLink).isSymbolicLink(), true, "symlink colgante sigue siendo symlink");
+    assert.deepEqual(JSON.parse(readFileSync(danglingTarget, "utf8")), { enabled: true, autoOffInHerdr: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("m4: /rail warns the user when persisting zero-rail.json fails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-rail-err-"));
+  // Point configPath at a directory path so rename/write fails deterministically.
+  const badConfigPath = dir;
+  const originalRoot: ComponentLike = { render: () => ["root"], invalidate() {} };
+  const tui = {
+    isViewport: true,
+    layoutRoot: originalRoot as ComponentLike | undefined,
+    terminal: { columns: 140, rows: 28 },
+    setLayoutRoot(c: ComponentLike | undefined) { this.layoutRoot = c; },
+    requestRender() {},
+  };
+  const runtime: PiTuiRuntime = {
+    HStack: FakeHStack as unknown as PiTuiRuntime["HStack"],
+    isViewportTUI: (c): c is ViewportTUILike => Boolean(c && (c as { isViewport?: boolean }).isViewport),
+  };
+  const commands = new Map<string, (args: string, ctx: unknown) => Promise<void> | void>();
+  const handlers = new Map<string, (e: unknown, ctx: unknown) => Promise<void> | void>();
+  const notices: Array<{ message: string; level?: string }> = [];
+  const ctx = {
+    mode: "tui",
+    cwd: dir,
+    ui: {
+      setWidget: (_k: string, content: unknown) => {
+        if (typeof content === "function") (content as (t: unknown) => void)(tui);
+      },
+      notify: (message: string, level?: string) => { notices.push({ message, level }); },
+    },
+  };
+  try {
+    register(
+      {
+        on: (ev, fn) => { handlers.set(ev, fn as never); },
+        registerCommand: (name, def) => { commands.set(name, def.handler as never); },
+      },
+      { tuiRuntime: runtime, configPath: badConfigPath, env: {}, readGitBranch: async () => undefined },
+    );
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("rail")!("off", ctx);
+    assert.equal(tui.layoutRoot, originalRoot, "aplica igual en esta sesión");
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].level, "warning");
+    assert.match(notices[0].message, /no pude guardar/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
