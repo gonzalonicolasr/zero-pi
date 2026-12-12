@@ -4,8 +4,10 @@
 // chat shrinks cleanly beside a live NERV ASCII/half-block rail with zero
 // terminal.write hacks and zero flicker. Automatically hides below 110 terminal
 // columns or outside fullscreen mode, restores the original layout root on
-// `/rail off` and `session_shutdown`, and supports EVA unit palettes
-// (eva01, eva00, eva02, eva08, mark06).
+// `/rail off` and `session_shutdown`, animates the neon ribbons & MAGI triad
+// continuously (slower when idle, faster when operating) via a single timer
+// that pauses when hidden/off, and provides 7 real terminal tabs:
+//   1·MAGI  2·GIT  3·HW  4·FORGE  5·EDD  6·MODELOS  7·ORQ
 //
 // Attribution: layout plumbing inspired by gentle-pi's `lib/shell-sidebar*.ts` (MIT);
 // visual language ported from Gon's NERV TUI aesthetics.
@@ -28,6 +30,158 @@ import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import { padToWidth, setWidthFns, truncateToWidth, visibleWidth } from "./zero-tui-layout.ts";
+import {
+  CPAM_URL,
+  MAX_HW_HISTORY,
+  MDL_BROKEN,
+  classifyCheckRollup,
+  cleanCpuModel,
+  computeCommitStats,
+  createHwReader,
+  dayKey,
+  defaultReadEddTabData,
+  defaultReadForgeTabData,
+  defaultReadGitTabData,
+  defaultReadModelsTabData,
+  defaultReadOrqTabData,
+  eddActiveSlug,
+  eddCounts,
+  groupCpamModels,
+  isGitHubRemote,
+  modelDimReason,
+  parseCommitDays,
+  parseCpamModelsPayload,
+  parseEddBacklog,
+  parseEddJsonl,
+  parseEddStory,
+  parseGhPrs,
+  parseGitLog,
+  parseGitStatusPorcelain2,
+  parseMeminfo,
+  parseNvidiaSmiCsv,
+  parseOrqEstado,
+  parseZeroJsonForForge,
+  pushHistorySample,
+  splitModelPrefix,
+  type CpuSnapshot,
+  type EddBacklogItem,
+  type EddDecisionItem,
+  type EddStorySnapshot,
+  type EddTabData,
+  type ForgeRunSummary,
+  type ForgeTabData,
+  type GitCommitItem,
+  type GitPrItem,
+  type GitTabData,
+  type GpuSnapshot,
+  type HwTabData,
+  type ModelGroup,
+  type ModelsTabData,
+  type OrqTabData,
+  type OrqWorkerItem,
+  type RamSnapshot,
+} from "./zero-rail-data.ts";
+import {
+  renderCommitHeatmapRows,
+  renderEddTabBody,
+  renderForgeTabBody,
+  renderGitTabBody,
+  renderHwSparkline,
+  renderHwTabBody,
+  renderModelsTabBody,
+  renderOrqTabBody,
+  renderTabBar,
+  type TabRenderContext,
+} from "./zero-rail-tabs.ts";
+import {
+  NERV_THEMES,
+  NERV_THEME_IDS,
+  PHASES,
+  RAIL_TABS,
+  RAIL_TAB_IDS,
+  RGB_NONE,
+  centerInCell,
+  isRailTabId,
+  mixRgb,
+  paint,
+  paletteRgb,
+  progressGauge,
+  renderCard,
+  renderHalfBlockRows,
+  resolveRailTab,
+  type NervPalette,
+  type NervRgb,
+  type NervThemeId,
+  type Phase,
+  type PhaseState,
+  type RailTabId,
+  type RailThemeChoice,
+  type SubagentState,
+  type ToolState,
+} from "./zero-rail-types.ts";
+
+export {
+  CPAM_URL,
+  MAX_HW_HISTORY,
+  MDL_BROKEN,
+  NERV_THEMES,
+  NERV_THEME_IDS,
+  PHASES,
+  RAIL_TABS,
+  RAIL_TAB_IDS,
+  classifyCheckRollup,
+  cleanCpuModel,
+  computeCommitStats,
+  dayKey,
+  eddActiveSlug,
+  eddCounts,
+  groupCpamModels,
+  isGitHubRemote,
+  isRailTabId,
+  modelDimReason,
+  parseCommitDays,
+  parseCpamModelsPayload,
+  parseEddBacklog,
+  parseEddJsonl,
+  parseEddStory,
+  parseGhPrs,
+  parseGitLog,
+  parseGitStatusPorcelain2,
+  parseMeminfo,
+  parseNvidiaSmiCsv,
+  parseOrqEstado,
+  parseZeroJsonForForge,
+  pushHistorySample,
+  renderCommitHeatmapRows,
+  renderHwSparkline,
+  renderTabBar,
+  resolveRailTab,
+  splitModelPrefix,
+  type CpuSnapshot,
+  type EddBacklogItem,
+  type EddDecisionItem,
+  type EddStorySnapshot,
+  type EddTabData,
+  type ForgeRunSummary,
+  type ForgeTabData,
+  type GitCommitItem,
+  type GitPrItem,
+  type GitTabData,
+  type GpuSnapshot,
+  type HwTabData,
+  type ModelGroup,
+  type ModelsTabData,
+  type NervThemeId,
+  type OrqTabData,
+  type OrqWorkerItem,
+  type Phase,
+  type PhaseState,
+  type RailTabId,
+  type RailThemeChoice,
+  type RamSnapshot,
+  type SubagentState,
+  type ToolState,
+};
 
 const execAsync = promisify(exec);
 
@@ -36,120 +190,19 @@ export const MIN_TERMINAL_WIDTH = 110;
 export const MAX_TOOLS = 5;
 export const MAX_SUBAGENTS = 6;
 export const BATTERY_ALERT_AT = 85;
+export const DEFAULT_BUSY_TICK_MS = 250;
+export const DEFAULT_IDLE_TICK_MS = 650;
 export const RAIL_ROOT_MARKER = Symbol.for("gon.pi.zero-rail.root");
 
 const CAPTURE_WIDGET_ID = "zero-rail-capture";
-const ANSI_RESET = "\x1b[0m";
 const SPIN_FRAMES = ["◐", "◓", "◑", "◒"] as const;
-const RGB_NONE = 0x01000000;
 
-export const PHASES = ["clarify", "explore", "plan", "analyze", "build", "veredicto"] as const;
-export type Phase = (typeof PHASES)[number];
-export type PhaseState = "pending" | "active" | "done" | "error";
-export type ToolState = "running" | "ok" | "error";
-export type SubagentState = "running" | "stopping" | "done" | "error";
-
-export const NERV_THEMES = {
-  eva01: {
-    label: "EVA-01",
-    purple: "#8b5cf6",
-    violet: "#7b3fb8",
-    lime: "#a3e635",
-    amber: "#f59e0b",
-    orange: "#ff7a1a",
-    red: "#ef4444",
-    pink: "#ff4d6d",
-    cyan: "#22d3ee",
-    text: "#ece2fb",
-    muted: "#8a73ad",
-    dim: "#5b4a75",
-    ink: "#140c22",
-    deep: "#2e2340",
-    chip: "#241a33",
-    chipDim: "#1c1529",
-    tabBg: "#3a2560",
-  },
-  eva00: {
-    label: "EVA-00",
-    purple: "#3b82f6",
-    violet: "#60a5fa",
-    lime: "#facc15",
-    amber: "#f59e0b",
-    orange: "#fb923c",
-    red: "#ef4444",
-    pink: "#ff4d6d",
-    cyan: "#7dd3fc",
-    text: "#e5e7eb",
-    muted: "#8b9bb4",
-    dim: "#475569",
-    ink: "#0b1220",
-    deep: "#1e2a44",
-    chip: "#16213a",
-    chipDim: "#111a2e",
-    tabBg: "#1d3a70",
-  },
-  eva02: {
-    label: "EVA-02",
-    purple: "#ef4444",
-    violet: "#dc2626",
-    lime: "#fbbf24",
-    amber: "#f59e0b",
-    orange: "#f97316",
-    red: "#ef4444",
-    pink: "#ff4d6d",
-    cyan: "#fdba74",
-    text: "#fde8e1",
-    muted: "#b0857a",
-    dim: "#6b3b33",
-    ink: "#1a0a08",
-    deep: "#3a1a14",
-    chip: "#2c1410",
-    chipDim: "#22100c",
-    tabBg: "#5a1a14",
-  },
-  eva08: {
-    label: "EVA-08",
-    purple: "#ec4899",
-    violet: "#f472b6",
-    lime: "#22c55e",
-    amber: "#f59e0b",
-    orange: "#fb923c",
-    red: "#ef4444",
-    pink: "#ff4d6d",
-    cyan: "#4ade80",
-    text: "#fce7f3",
-    muted: "#b47e9e",
-    dim: "#6b3a5a",
-    ink: "#1a0a14",
-    deep: "#3a1430",
-    chip: "#2c1224",
-    chipDim: "#220e1c",
-    tabBg: "#5c1846",
-  },
-  mark06: {
-    label: "MK.06",
-    purple: "#3b82f6",
-    violet: "#1e3a8a",
-    lime: "#cbd5e1",
-    amber: "#f59e0b",
-    orange: "#94a3b8",
-    red: "#ef4444",
-    pink: "#ff4d6d",
-    cyan: "#93c5fd",
-    text: "#e2e8f0",
-    muted: "#94a3b8",
-    dim: "#475569",
-    ink: "#0a0f1e",
-    deep: "#1e293b",
-    chip: "#172036",
-    chipDim: "#111827",
-    tabBg: "#1e3a8a",
-  },
-} as const;
-
-export type NervThemeId = keyof typeof NERV_THEMES;
-export const NERV_THEME_IDS = Object.keys(NERV_THEMES) as NervThemeId[];
-export type RailThemeChoice = NervThemeId | "auto";
+const GIT_POLL_MS = 15_000;
+const HW_POLL_MS = 3_000;
+const FORGE_POLL_MS = 10_000;
+const EDD_POLL_MS = 5_000;
+const MODELS_POLL_MS = 300_000;
+const ORQ_POLL_MS = 5_000;
 
 const PHASE_FROM_AGENT: Record<string, Phase> = {
   "zero-clarify": "clarify",
@@ -191,6 +244,9 @@ export interface SessionUsage {
 }
 
 export interface RailState {
+  activeTab: RailTabId;
+  animEnabled: boolean;
+  modelsScroll: number;
   model?: string;
   provider?: string;
   thinkingLevel?: string;
@@ -214,6 +270,12 @@ export interface RailState {
   phases: Record<Phase, PhaseState>;
   subagents: SubagentItem[];
   tools: ToolItem[];
+  gitTab?: GitTabData;
+  hwTab?: HwTabData;
+  forgeTab?: ForgeTabData;
+  eddTab?: EddTabData;
+  modelsTab?: ModelsTabData;
+  orqTab?: OrqTabData;
 }
 
 export interface RailConfig {
@@ -221,6 +283,7 @@ export interface RailConfig {
   autoOffInHerdr: boolean;
   theme?: RailThemeChoice;
   anim?: boolean;
+  tab?: RailTabId;
 }
 
 export interface RailTheme {
@@ -279,12 +342,25 @@ interface PiSessionManager {
   getSessionId?(): string;
 }
 
+interface PiModelLike {
+  id?: string;
+  name?: string;
+  provider?: string;
+  contextWindow?: number;
+}
+
+interface PiModelRegistryLike {
+  find?(provider: string, modelId: string): PiModelLike | undefined;
+  getAvailable?(): PiModelLike[];
+}
+
 interface PiCtx {
   mode?: string;
   cwd?: string;
-  model?: { id?: string; name?: string; provider?: string; contextWindow?: number };
+  model?: PiModelLike;
   thinkingLevel?: string;
   sessionManager?: PiSessionManager;
+  modelRegistry?: PiModelRegistryLike;
   getContextUsage?(): { tokens?: number; contextWindow?: number; percent?: number } | null | undefined;
   ui?: {
     theme?: RailTheme;
@@ -294,6 +370,7 @@ interface PiCtx {
       options?: { placement?: "aboveEditor" | "belowEditor" },
     ) => void;
     notify?: (message: string, level?: "info" | "warning" | "error") => void;
+    select?: (title: string, items: string[]) => Promise<string | undefined>;
   };
 }
 
@@ -304,6 +381,8 @@ interface PiEventBus {
 interface PiAPI {
   on(event: string, handler: (event: unknown, ctx: PiCtx) => unknown): void;
   registerCommand?(name: string, options: { description: string; handler: (args: string, ctx: PiCtx) => unknown }): void;
+  registerShortcut?(shortcut: string, options: { description: string; handler: (ctx: PiCtx) => unknown }): void;
+  setModel?(model: PiModelLike): Promise<boolean> | boolean;
   getThinkingLevel?(): string | undefined;
   events?: PiEventBus;
 }
@@ -321,7 +400,15 @@ export interface RegisterOptions {
   now?: () => number;
   readGitBranch?: (cwd: string | undefined) => Promise<string | undefined>;
   readGitStatus?: (cwd: string | undefined) => Promise<GitStatusInfo | undefined>;
+  readGitTab?: (cwd: string | undefined, prev?: GitTabData, opts?: { forcePrs?: boolean; now?: number }) => Promise<GitTabData>;
+  readHwTab?: (prev?: HwTabData, now?: number) => Promise<HwTabData>;
+  readForgeTab?: (cwd: string | undefined, env?: NodeJS.ProcessEnv, now?: number) => Promise<ForgeTabData>;
+  readEddTab?: (cwd: string | undefined, now?: number) => Promise<EddTabData>;
+  readModelsTab?: (fallbackIds?: readonly string[], now?: number) => Promise<ModelsTabData>;
+  readOrqTab?: (now?: number) => Promise<OrqTabData>;
   subagentTickMs?: number;
+  idleTickMs?: number;
+  busyTickMs?: number;
 }
 
 const DEFAULT_CONFIG: RailConfig = {
@@ -335,6 +422,9 @@ export function isNervThemeId(value: string | undefined): value is NervThemeId {
 
 export function createRailState(): RailState {
   return {
+    activeTab: "magi",
+    animEnabled: true,
+    modelsScroll: 0,
     tokensIn: 0,
     tokensOut: 0,
     costUsd: 0,
@@ -403,6 +493,9 @@ export function readRailConfig(path: string = railConfigPath()): RailConfig {
     if (typeof raw?.anim === "boolean") {
       out.anim = raw.anim;
     }
+    if (typeof raw?.tab === "string" && isRailTabId(raw.tab)) {
+      out.tab = raw.tab;
+    }
     return out;
   } catch {
     return { ...DEFAULT_CONFIG };
@@ -437,6 +530,7 @@ export function writeRailConfig(config: RailConfig, path: string = railConfigPat
   };
   if (config.theme !== undefined) payload.theme = config.theme;
   if (config.anim !== undefined) payload.anim = config.anim;
+  if (config.tab !== undefined) payload.tab = config.tab;
 
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   try {
@@ -858,36 +952,8 @@ export function applySubagentBusEvent(
 }
 
 // ---------------------------------------------------------------------------
-// Truecolor ANSI + half-block raster primitives (NERV EVA aesthetic)
+// Header & Footer renderers (neon waves, MAGI triad, EFFORT meter)
 // ---------------------------------------------------------------------------
-
-function hexToRgbInt(hex: string): number {
-  return parseInt(hex.slice(1), 16);
-}
-
-function rgbFgCode(rgb: number): string {
-  return `\x1b[38;2;${(rgb >> 16) & 255};${(rgb >> 8) & 255};${rgb & 255}m`;
-}
-
-function rgbBgCode(rgb: number): string {
-  return `\x1b[48;2;${(rgb >> 16) & 255};${(rgb >> 8) & 255};${rgb & 255}m`;
-}
-
-function mixRgb(a: number, b: number, k: number): number {
-  const t = Number.isFinite(k) ? Math.max(0, Math.min(1, k)) : 0;
-  const ch = (shift: number): number =>
-    Math.round(((a >> shift) & 255) * (1 - t) + ((b >> shift) & 255) * t);
-  return (ch(16) << 16) | (ch(8) << 8) | ch(0);
-}
-
-function paint(text: string, fgHex?: string, bgHex?: string, bold = false): string {
-  if (!text) return "";
-  let prefix = "";
-  if (bold) prefix += "\x1b[1m";
-  if (fgHex) prefix += rgbFgCode(hexToRgbInt(fgHex));
-  if (bgHex) prefix += rgbBgCode(hexToRgbInt(bgHex));
-  return prefix ? `${prefix}${text}${ANSI_RESET}` : text;
-}
 
 function safeThemeFg(theme: RailTheme | undefined, role: string, text: string, fallbackHex: string): string {
   if (theme && typeof theme.fg === "function") {
@@ -900,124 +966,6 @@ function safeThemeFg(theme: RailTheme | undefined, role: string, text: string, f
   return paint(text, fallbackHex);
 }
 
-/**
- * Render a 2D pixel grid (cols × rows*2) into `rows` terminal lines using
- * Unicode upper/lower half-block glyphs (`▀`, `▄`, `█`) with 24-bit ANSI colors.
- */
-function renderHalfBlockRows(
-  cols: number,
-  rows: number,
-  sample: (x: number, py: number) => number,
-): string[] {
-  if (cols <= 0 || rows <= 0) return [];
-  const out: string[] = [];
-  for (let row = 0; row < rows; row++) {
-    let buf = "";
-    let lastFg = -1;
-    let lastBg = -1;
-    let active = false;
-    for (let x = 0; x < cols; x++) {
-      const top = sample(x, row * 2);
-      const bot = sample(x, row * 2 + 1);
-      if (top === RGB_NONE && bot === RGB_NONE) {
-        if (active) {
-          buf += ANSI_RESET;
-          lastFg = -1;
-          lastBg = -1;
-          active = false;
-        }
-        buf += " ";
-        continue;
-      }
-      if (top !== RGB_NONE && bot === RGB_NONE) {
-        if (lastBg !== -1) {
-          buf += ANSI_RESET;
-          lastFg = -1;
-          lastBg = -1;
-        }
-        if (lastFg !== top) {
-          buf += rgbFgCode(top);
-          lastFg = top;
-        }
-        buf += "▀";
-        active = true;
-        continue;
-      }
-      if (top === RGB_NONE && bot !== RGB_NONE) {
-        if (lastBg !== -1) {
-          buf += ANSI_RESET;
-          lastFg = -1;
-          lastBg = -1;
-        }
-        if (lastFg !== bot) {
-          buf += rgbFgCode(bot);
-          lastFg = bot;
-        }
-        buf += "▄";
-        active = true;
-        continue;
-      }
-      if (top === bot) {
-        if (lastBg !== -1) {
-          buf += ANSI_RESET;
-          lastFg = -1;
-          lastBg = -1;
-        }
-        if (lastFg !== top) {
-          buf += rgbFgCode(top);
-          lastFg = top;
-        }
-        buf += "█";
-        active = true;
-        continue;
-      }
-      if (lastFg !== top) {
-        buf += rgbFgCode(top);
-        lastFg = top;
-      }
-      if (lastBg !== bot) {
-        buf += rgbBgCode(bot);
-        lastBg = bot;
-      }
-      buf += "▀";
-      active = true;
-    }
-    if (active) buf += ANSI_RESET;
-    out.push(buf);
-  }
-  return out;
-}
-
-type NervPalette = (typeof NERV_THEMES)[NervThemeId];
-
-interface NervRgb {
-  purple: number;
-  violet: number;
-  lime: number;
-  amber: number;
-  orange: number;
-  red: number;
-  pink: number;
-  cyan: number;
-  ink: number;
-  deep: number;
-}
-
-function paletteRgb(p: NervPalette): NervRgb {
-  return {
-    purple: hexToRgbInt(p.purple),
-    violet: hexToRgbInt(p.violet),
-    lime: hexToRgbInt(p.lime),
-    amber: hexToRgbInt(p.amber),
-    orange: hexToRgbInt(p.orange),
-    red: hexToRgbInt(p.red),
-    pink: hexToRgbInt(p.pink),
-    cyan: hexToRgbInt(p.cyan),
-    ink: hexToRgbInt(p.ink),
-    deep: hexToRgbInt(p.deep),
-  };
-}
-
 function renderWaveBanner(
   cols: number,
   rows: number,
@@ -1028,15 +976,15 @@ function renderWaveBanner(
   patternBlue: boolean,
 ): string[] {
   const h = rows * 2;
-  const t = frame * (working ? 0.22 : 0.08);
+  const t = frame * (working ? 0.24 : 0.09);
   const [hi, lo] = alert
     ? [rgb.pink, rgb.red]
     : patternBlue
       ? [rgb.amber, rgb.orange]
       : [rgb.lime, rgb.purple];
   const amp = (h - 1) / 2;
-  const glintA = ((frame * (working ? 0.9 : 0.35)) % (cols + 16)) - 8;
-  const glintB = cols - (((frame * (working ? 0.7 : 0.25)) % (cols + 16)) - 8);
+  const glintA = ((frame * (working ? 0.95 : 0.4)) % (cols + 16)) - 8;
+  const glintB = cols - (((frame * (working ? 0.75 : 0.3)) % (cols + 16)) - 8);
   return renderHalfBlockRows(cols, rows, (x, y) => {
     const w1 = amp + Math.sin(x * 0.2 + t) * amp * 0.85;
     const w2 = amp + Math.sin(x * 0.13 - t * 0.7 + 1.3) * amp * 0.65;
@@ -1071,17 +1019,6 @@ export function effortLevelIndex(thinkingLevel: string | undefined): number {
   if (key === "xhigh") return 4;
   if (key === "max") return 5;
   return 0;
-}
-
-function effortHueRgb(levelIdx: number, rgb: NervRgb): number {
-  switch (levelIdx) {
-    case 1: return rgb.cyan;
-    case 2: return rgb.lime;
-    case 3: return rgb.amber;
-    case 4: return rgb.orange;
-    case 5: return rgb.red;
-    default: return rgb.purple;
-  }
 }
 
 function effortHueHex(levelIdx: number, p: NervPalette): string {
@@ -1134,26 +1071,6 @@ function renderEffortMeter(
   });
 }
 
-function centerInCell(text: string, width: number, fgHex: string, bgHex: string, bold = false): string {
-  const clipped = truncateToWidth(text, width, "");
-  const w = visibleWidth(clipped);
-  const left = Math.max(0, Math.floor((width - w) / 2));
-  const right = Math.max(0, width - w - left);
-  return paint(`${" ".repeat(left)}${clipped}${" ".repeat(right)}`, fgHex, bgHex, bold);
-}
-
-function syncGauge(percent: number | undefined, slots: number, p: NervPalette): string {
-  if (slots <= 0) return "";
-  if (percent == null || !Number.isFinite(percent)) {
-    return paint("┈".repeat(slots), p.dim);
-  }
-  const clamped = Math.max(0, Math.min(100, percent));
-  const filled = Math.round((clamped / 100) * slots);
-  const fillHex = clamped < 50 ? p.lime : clamped < 80 ? p.amber : p.red;
-  const empty = Math.max(0, slots - filled);
-  return `${paint("━".repeat(filled), fillHex)}${paint("┈".repeat(empty), p.dim)}`;
-}
-
 function phaseGlyphNerv(status: PhaseState, p: NervPalette): string {
   switch (status) {
     case "active": return paint("▸", p.orange, undefined, true);
@@ -1189,136 +1106,15 @@ function toolGlyphNerv(status: ToolState, p: NervPalette): string {
   }
 }
 
-function renderCard(title: string, borderHex: string, bodyRows: string[], innerWidth: number): string[] {
-  if (innerWidth < 8) {
-    return [padToWidth(paint(title, borderHex, undefined, true), innerWidth), ...bodyRows.map((r) => padToWidth(r, innerWidth))];
-  }
-  const contentW = innerWidth - 4; // "│ " + content + " │"
-  const horiz = "─".repeat(innerWidth - 2);
-  const top = paint(`╭${horiz}╮`, borderHex);
-  const bot = paint(`╰${horiz}╯`, borderHex);
-  const side = paint("│", borderHex);
-  const wrapRow = (content: string): string => `${side} ${padToWidth(content, contentW)} ${side}`;
-  return [
-    top,
-    wrapRow(paint(title, borderHex, undefined, true)),
-    ...bodyRows.map(wrapRow),
-    bot,
-  ];
-}
-
-export interface RenderRailOptions {
-  theme?: RailTheme;
-  rows?: number;
-  now?: number;
-}
-
-/**
- * Render the right-hand NERV ASCII rail at exactly `width` columns per line.
- *
- * Each line starts with a 1-cell left divider `│ ` so the column reads as a
- * native sidebar beside pi's chat viewport. Never exceeds `width` cells or
- * `rows` height when `rows` is provided.
- */
-export function renderRail(state: RailState, width: number, options: RenderRailOptions = {}): string[] {
-  if (!Number.isFinite(width) || width <= 0) return [];
-  const theme = options.theme;
-  const now = options.now ?? Date.now();
-  const safeWidth = Math.floor(width);
-  const p = NERV_THEMES[state.nervTheme] ?? NERV_THEMES.eva01;
-  const rgb = paletteRgb(p);
-
-  const sep = safeThemeFg(theme, "borderMuted", "│", p.dim);
-
-  if (safeWidth < 12) {
-    const line = padToWidth(`${sep}${paint("N", p.purple, undefined, true)}`, safeWidth);
-    return [line];
-  }
-
-  const innerWidth = safeWidth - 2; // "│ " prefix
-  const line = (content: string): string => `${sep} ${padToWidth(content, innerWidth)}`;
-  const blank = (): string => `${sep} ${" ".repeat(innerWidth)}`;
-  const targetRows =
-    typeof options.rows === "number" && Number.isFinite(options.rows) && options.rows > 0
-      ? Math.floor(options.rows)
-      : undefined;
-
-  const isBusy = state.working || hasRunningSubagent(state);
-  const alert = (state.ctxPercent ?? 0) >= BATTERY_ALERT_AT;
-  const blink = state.frame % 2 === 0;
-  const hasPatternBlue = Boolean(state.patternBlue);
-
-  // ---- 1. Header: NERV badge + status pill + neon ribbons + MAGI triad ----
-  const header: string[] = [];
-
-  const nervBadge = paint(" NERV ", p.ink, alert && blink ? p.lime : p.purple, true);
-  const jpPart = innerWidth >= 32
-    ? `${paint(" ネルフ", p.orange, undefined, true)}${paint(" / MAGI", p.dim)}`
-    : innerWidth >= 24
-      ? paint(" ネルフ", p.orange, undefined, true)
-      : "";
-  const leftHead = `${nervBadge}${jpPart}`;
-  const statusText = isBusy
-    ? innerWidth >= 32
-      ? ` ${SPIN_FRAMES[state.frame % SPIN_FRAMES.length]} OPERANDO `
-      : ` ${SPIN_FRAMES[state.frame % SPIN_FRAMES.length]} ON `
-    : innerWidth >= 34
-      ? " ◎ EN ESPERA "
-      : " ◎ ESPERA ";
-  const rightHead = isBusy
-    ? paint(statusText, p.ink, p.lime, true)
-    : paint(statusText, p.muted, p.chip);
-
-  const headGap = innerWidth - visibleWidth(leftHead) - visibleWidth(rightHead);
-  if (headGap >= 1) {
-    header.push(line(`${leftHead}${" ".repeat(headGap)}${rightHead}`));
-  } else {
-    header.push(line(leftHead));
-  }
-
-  const showWave = !targetRows || targetRows >= 22;
-  if (showWave) {
-    const waveRows = !targetRows || targetRows >= 28 ? 3 : 2;
-    for (const wline of renderWaveBanner(innerWidth, waveRows, rgb, state.frame, isBusy, alert, hasPatternBlue)) {
-      header.push(line(wline));
-    }
-  }
-
-  const showMagi = innerWidth >= 21 && (!targetRows || targetRows >= 18);
-  if (showMagi) {
-    const baseCw = Math.floor((innerWidth - 2) / 3);
-    const extra = innerWidth - (baseCw * 3 + 2);
-    const widths = [baseCw, baseCw + extra, baseCw];
-    const names = baseCw >= 11
-      ? ["MELCHIOR·1", "BALTHASAR·2", "CASPER·3"]
-      : baseCw >= 8
-        ? ["MELCH·1", "BALTH·2", "CASP·3"]
-        : ["MEL·1", "BAL·2", "CAS·3"];
-    const votes = [0, 1, 2].map((i) => {
-      if (alert || (hasPatternBlue && i === 2)) {
-        return { word: "◆ 否決", fg: blink ? p.lime : p.red, bg: p.chipDim, active: true };
-      }
-      if (isBusy && Math.floor(state.frame / 2) % 3 === i) {
-        return { word: "◆ 審議", fg: p.lime, bg: p.tabBg, active: true };
-      }
-      if (isBusy) {
-        return { word: "待機", fg: p.dim, bg: p.chipDim, active: false };
-      }
-      return { word: "承認", fg: p.muted, bg: p.chipDim, active: false };
-    });
-    const rowTop = names
-      .map((name, i) => centerInCell(name, widths[i], votes[i].active ? votes[i].fg : p.text, votes[i].bg, votes[i].active))
-      .join(" ");
-    const rowBot = votes
-      .map((v, i) => centerInCell(v.word, widths[i], v.fg, v.bg, v.active))
-      .join(" ");
-    header.push(line(rowTop));
-    header.push(line(rowBot));
-  }
-
-  // ---- 2. Body cards ----
+function renderMagiBody(
+  state: RailState,
+  ctx: TabRenderContext,
+  alert: boolean,
+  blink: boolean,
+  hasPatternBlue: boolean,
+): string[] {
   const body: string[] = [];
-  const cardInnerW = Math.max(8, innerWidth - 4);
+  const { p, innerWidth, cardInnerW, now, line, blank } = ctx;
 
   // Card A: SINCRONIZACIÓN / BATERÍA INTERNA
   const syncRows: string[] = [];
@@ -1334,11 +1130,11 @@ export function renderRail(state: RailState, width: number, options: RenderRailO
     const rightTxt = `${pct}%${tokLabel}`;
     const gaugeW = Math.max(4, cardInnerW - 6 - rightTxt.length - 1);
     syncRows.push(
-      `${paint("SYNC  ", p.muted)}${syncGauge(pct, gaugeW, p)} ${paint(`${pct}%`, pctHex, undefined, true)}${tokLabel ? paint(tokLabel, p.dim) : ""}`,
+      `${paint("SYNC  ", p.muted)}${progressGauge(pct, gaugeW, p)} ${paint(`${pct}%`, pctHex, undefined, true)}${tokLabel ? paint(tokLabel, p.dim) : ""}`,
     );
   } else {
     const gaugeW = Math.max(4, cardInnerW - 6 - 3);
-    syncRows.push(`${paint("SYNC  ", p.muted)}${syncGauge(undefined, gaugeW, p)}${paint("  –", p.dim)}`);
+    syncRows.push(`${paint("SYNC  ", p.muted)}${progressGauge(undefined, gaugeW, p)}${paint("  –", p.dim)}`);
   }
 
   const costText = `US${formatUsd(state.costUsd)}`;
@@ -1356,7 +1152,6 @@ export function renderRail(state: RailState, width: number, options: RenderRailO
 
   const syncTitle = alert ? "⚠ BATERÍA INTERNA" : "⬢ SINCRONIZACIÓN";
   const syncBorder = alert ? (blink ? p.lime : p.red) : p.purple;
-  body.push(blank());
   for (const r of renderCard(syncTitle, syncBorder, syncRows, innerWidth)) {
     body.push(line(r));
   }
@@ -1455,7 +1250,7 @@ export function renderRail(state: RailState, width: number, options: RenderRailO
     body.push(line(r));
   }
 
-  // Card E: GIT
+  // Card E: GIT compact summary
   const gitRows: string[] = [];
   if (state.branch) {
     const dirtyTag =
@@ -1474,14 +1269,139 @@ export function renderRail(state: RailState, width: number, options: RenderRailO
     body.push(line(r));
   }
 
-  // ---- 3. Footer: EFFORT stepped half-block meter + unit tag ----
+  return body;
+}
+
+export interface RenderRailOptions {
+  theme?: RailTheme;
+  rows?: number;
+  now?: number;
+}
+
+/**
+ * Render the right-hand NERV ASCII rail at exactly `width` columns per line.
+ *
+ * Each line starts with a 1-cell left divider `│ ` so the column reads as a
+ * native sidebar beside pi's chat viewport. Never exceeds `width` cells or
+ * `rows` height when `rows` is provided.
+ */
+export function renderRail(state: RailState, width: number, options: RenderRailOptions = {}): string[] {
+  if (!Number.isFinite(width) || width <= 0) return [];
+  const theme = options.theme;
+  const now = options.now ?? Date.now();
+  const safeWidth = Math.floor(width);
+  const p = NERV_THEMES[state.nervTheme] ?? NERV_THEMES.eva01;
+  const rgb = paletteRgb(state.nervTheme);
+
+  const sep = safeThemeFg(theme, "borderMuted", "│", p.dim);
+
+  if (safeWidth < 12) {
+    const line = padToWidth(`${sep}${paint("N", p.purple, undefined, true)}`, safeWidth);
+    return [line];
+  }
+
+  const innerWidth = safeWidth - 2; // "│ " prefix
+  const line = (content: string): string => `${sep} ${padToWidth(content, innerWidth)}`;
+  const blank = (): string => `${sep} ${" ".repeat(innerWidth)}`;
+  const targetRows =
+    typeof options.rows === "number" && Number.isFinite(options.rows) && options.rows > 0
+      ? Math.floor(options.rows)
+      : undefined;
+
+  const isBusy = state.working || hasRunningSubagent(state);
+  const alert = (state.ctxPercent ?? 0) >= BATTERY_ALERT_AT;
+  const blink = state.frame % 2 === 0;
+  const hasPatternBlue = Boolean(state.patternBlue);
+
+  // ---- 1. Header: NERV badge + status pill + neon ribbons + MAGI triad + tabs ----
+  const header: string[] = [];
+
+  const nervBadge = paint(" NERV ", p.ink, alert && blink ? p.lime : p.purple, true);
+  const jpPart = innerWidth >= 32
+    ? `${paint(" ネルフ", p.orange, undefined, true)}${paint(" / MAGI", p.dim)}`
+    : innerWidth >= 24
+      ? paint(" ネルフ", p.orange, undefined, true)
+      : "";
+  const leftHead = `${nervBadge}${jpPart}`;
+  const statusText = isBusy
+    ? innerWidth >= 32
+      ? ` ${SPIN_FRAMES[state.frame % SPIN_FRAMES.length]} OPERANDO `
+      : ` ${SPIN_FRAMES[state.frame % SPIN_FRAMES.length]} ON `
+    : innerWidth >= 34
+      ? " ◎ EN ESPERA "
+      : " ◎ ESPERA ";
+  const rightHead = isBusy
+    ? paint(statusText, p.ink, p.lime, true)
+    : paint(statusText, p.muted, p.chip);
+
+  const headGap = innerWidth - visibleWidth(leftHead) - visibleWidth(rightHead);
+  if (headGap >= 1) {
+    header.push(line(`${leftHead}${" ".repeat(headGap)}${rightHead}`));
+  } else {
+    header.push(line(leftHead));
+  }
+
+  const showWave = !targetRows || targetRows >= 22;
+  if (showWave) {
+    const waveRows = !targetRows || targetRows >= 46 ? 3 : 2;
+    for (const wline of renderWaveBanner(innerWidth, waveRows, rgb, state.frame, isBusy, alert, hasPatternBlue)) {
+      header.push(line(wline));
+    }
+  }
+
+  const showMagi = innerWidth >= 21 && (!targetRows || targetRows >= 18);
+  if (showMagi) {
+    const baseCw = Math.floor((innerWidth - 2) / 3);
+    const extra = innerWidth - (baseCw * 3 + 2);
+    const widths = [baseCw, baseCw + extra, baseCw];
+    const names = baseCw >= 11
+      ? ["MELCHIOR·1", "BALTHASAR·2", "CASPER·3"]
+      : baseCw >= 8
+        ? ["MELCH·1", "BALTH·2", "CASP·3"]
+        : ["MEL·1", "BAL·2", "CAS·3"];
+    const idleSweep = Math.floor(state.frame / 4) % 3;
+    const votes = [0, 1, 2].map((i) => {
+      if (alert || (hasPatternBlue && i === 2)) {
+        return { word: "◆ 否決", fg: blink ? p.lime : p.red, bg: p.chipDim, active: true };
+      }
+      if (isBusy && Math.floor(state.frame / 2) % 3 === i) {
+        return { word: "◆ 審議", fg: p.lime, bg: p.tabBg, active: true };
+      }
+      if (isBusy) {
+        return { word: "待機", fg: p.dim, bg: p.chipDim, active: false };
+      }
+      // Subtle slow triad sweep even while idle when animation is on.
+      if (state.animEnabled && idleSweep === i) {
+        return { word: "◇ 承認", fg: p.cyan, bg: p.chip, active: true };
+      }
+      return { word: "承認", fg: p.muted, bg: p.chipDim, active: false };
+    });
+    const rowTop = names
+      .map((name, i) => centerInCell(name, widths[i], votes[i].active ? votes[i].fg : p.text, votes[i].bg, votes[i].active))
+      .join(" ");
+    const rowBot = votes
+      .map((v, i) => centerInCell(v.word, widths[i], v.fg, v.bg, v.active))
+      .join(" ");
+    header.push(line(rowTop));
+    header.push(line(rowBot));
+  }
+
+  // Tab bar right below MAGI triad
+  const showTabs = !targetRows || targetRows >= 14;
+  if (showTabs) {
+    for (const tline of renderTabBar(state.activeTab, innerWidth, p)) {
+      header.push(line(tline));
+    }
+  }
+
+  // ---- 2. Footer pre-computation so body tabs know exact vertical budget ----
   const footer: string[] = [];
   const lvl = effortLevelIndex(state.thinkingLevel);
   const hueHex = effortHueHex(lvl, p);
   const hot = lvl === 5 && blink;
   const effName = lvl > 0 ? EFFORT_LEVELS[lvl - 1].label : (state.thinkingLevel || "OFF").toUpperCase();
 
-  if (innerWidth >= 35) {
+  if (innerWidth >= 35 && (!targetRows || targetRows >= 44)) {
     const chips = NERV_THEME_IDS.map((id) => {
       const lbl = NERV_THEMES[id].label;
       return id === state.nervTheme
@@ -1521,6 +1441,50 @@ export function renderRail(state: RailState, width: number, options: RenderRailO
     footer.push(line(labels));
   }
 
+  const canDockFooter = targetRows !== undefined && targetRows >= header.length + footer.length + 6;
+  const bodyBudget = targetRows !== undefined ? (canDockFooter ? targetRows - header.length - footer.length : Math.max(0, targetRows - header.length)) : undefined;
+
+  // ---- 3. Body for active tab ----
+  const cardInnerW = Math.max(8, innerWidth - 4);
+  const tabCtx: TabRenderContext = {
+    innerWidth,
+    cardInnerW,
+    bodyBudget,
+    p,
+    rgb,
+    frame: state.frame,
+    animEnabled: state.animEnabled,
+    now,
+    line,
+    blank,
+  };
+
+  let body: string[];
+  switch (state.activeTab) {
+    case "git":
+      body = renderGitTabBody(state.gitTab, tabCtx);
+      break;
+    case "hw":
+      body = renderHwTabBody(state.hwTab, tabCtx);
+      break;
+    case "forge":
+      body = renderForgeTabBody(state.forgeTab, state.phases, state.sddActive, tabCtx);
+      break;
+    case "edd":
+      body = renderEddTabBody(state.eddTab, tabCtx);
+      break;
+    case "modelos":
+      body = renderModelsTabBody(state.modelsTab, state.model, state.provider, state.modelsScroll, tabCtx);
+      break;
+    case "orq":
+      body = renderOrqTabBody(state.orqTab, tabCtx);
+      break;
+    case "magi":
+    default:
+      body = renderMagiBody(state, tabCtx, alert, blink, hasPatternBlue);
+      break;
+  }
+
   // ---- 4. Compose header + body + bottom-docked EFFORT footer ----
   if (!targetRows) {
     return [...header, ...body, blank(), ...footer];
@@ -1530,8 +1494,6 @@ export function renderRail(state: RailState, width: number, options: RenderRailO
     return header.slice(0, targetRows);
   }
 
-  // Keep footer pinned at bottom when there is enough height for header + at least the sync card + footer.
-  const canDockFooter = targetRows >= header.length + footer.length + 6;
   if (!canDockFooter) {
     const combined = [...header, ...body];
     if (combined.length >= targetRows) return combined.slice(0, targetRows);
@@ -1539,9 +1501,8 @@ export function renderRail(state: RailState, width: number, options: RenderRailO
     return combined;
   }
 
-  const bodyBudget = targetRows - header.length - footer.length;
-  const fittedBody = body.length > bodyBudget ? body.slice(0, bodyBudget) : [...body];
-  while (fittedBody.length < bodyBudget) {
+  const fittedBody = body.length > bodyBudget! ? body.slice(0, bodyBudget!) : [...body];
+  while (fittedBody.length < bodyBudget!) {
     fittedBody.push(blank());
   }
   return [...header, ...fittedBody, ...footer];
@@ -1608,6 +1569,46 @@ function isEditToolName(toolName: string): boolean {
   return /^(edit|write|multiedit|notebookedit)$/i.test(toolName);
 }
 
+function resolveRegistryModel(ctx: PiCtx, targetId: string): PiModelLike | undefined {
+  const reg = ctx.modelRegistry;
+  if (!reg) return undefined;
+  const query = targetId.trim();
+  if (!query) return undefined;
+
+  const available = typeof reg.getAvailable === "function" ? reg.getAvailable() : [];
+
+  // 1. Exact provider/id split against known providers
+  const slash = query.indexOf("/");
+  if (slash > 0 && typeof reg.find === "function") {
+    const prov = query.slice(0, slash);
+    const rest = query.slice(slash + 1);
+    const direct = reg.find(prov, rest);
+    if (direct) return direct;
+  }
+
+  // 2. CPAM models in pi live under `cliproxy`
+  if (typeof reg.find === "function") {
+    const cpam = reg.find("cliproxy", query);
+    if (cpam) return cpam;
+    if (ctx.model?.provider) {
+      const sameProv = reg.find(ctx.model.provider, query);
+      if (sameProv) return sameProv;
+    }
+  }
+
+  // 3. Exact match across available models
+  const exact = available.find((m) => m.id === query || `${m.provider}/${m.id}` === query);
+  if (exact) return exact;
+
+  // 4. Case-insensitive substring fallback
+  const lower = query.toLowerCase();
+  return available.find(
+    (m) =>
+      (m.id ?? "").toLowerCase().includes(lower) ||
+      `${m.provider ?? ""}/${m.id ?? ""}`.toLowerCase().includes(lower),
+  );
+}
+
 export default function register(pi?: PiAPI, options: RegisterOptions = {}): void {
   if (!pi || typeof pi.on !== "function") return;
 
@@ -1623,14 +1624,25 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           return branch ? { branch } : undefined;
         }
       : defaultReadGitStatus);
+  const readGitTab = options.readGitTab ?? defaultReadGitTabData;
+  const readHwTab = options.readHwTab ?? createHwReader();
+  const readForgeTab = options.readForgeTab ?? defaultReadForgeTabData;
+  const readEddTab = options.readEddTab ?? defaultReadEddTabData;
+  const readModelsTab = options.readModelsTab ?? defaultReadModelsTabData;
+  const readOrqTab = options.readOrqTab ?? defaultReadOrqTabData;
+
   const subagentTickMs = typeof options.subagentTickMs === "number" && options.subagentTickMs > 0 ? options.subagentTickMs : 1000;
+  const busyTickMs = typeof options.busyTickMs === "number" && options.busyTickMs > 0 ? options.busyTickMs : DEFAULT_BUSY_TICK_MS;
+  const idleTickMs = typeof options.idleTickMs === "number" && options.idleTickMs > 0 ? options.idleTickMs : DEFAULT_IDLE_TICK_MS;
 
   const state = createRailState();
   const usageTracker = createUsageTracker();
   let config: RailConfig = readRailConfig(configPath);
   let enabled = resolveInitialEnabled(config, env);
   let animEnabled = resolveAnimEnabled(config, env);
+  state.animEnabled = animEnabled;
   state.nervTheme = resolveNervTheme(config, env, sharedThemePath);
+  if (config.tab) state.activeTab = config.tab;
 
   let runtime: PiTuiRuntime | undefined = options.tuiRuntime;
   const runtimePromise: Promise<PiTuiRuntime | undefined> = runtime
@@ -1652,21 +1664,246 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
   let originalRoot: ComponentLike | undefined;
   let mountedWrapper: ComponentLike | undefined;
   let mounted = false;
+
   let gitInFlight = false;
+  let gitTabInFlight = false;
+  let hwInFlight = false;
+  let forgeInFlight = false;
+  let eddInFlight = false;
+  let modelsInFlight = false;
+  let orqInFlight = false;
+
   let stateVersion = 0;
-  let subagentTimer: ReturnType<typeof setInterval> | undefined;
+  let tickTimer: ReturnType<typeof setTimeout> | undefined;
 
   let cache:
     | { width: number; rows: number | undefined; version: number; secBucket: number | undefined; lines: string[] }
     | undefined;
 
-  const shouldTick = (): boolean => hasRunningSubagent(state) || (animEnabled && state.working);
+  const isRailVisible = (): boolean => {
+    if (!mounted || !enabled || !capturedTui) return false;
+    const cols = capturedTui.terminal?.columns;
+    if (typeof cols === "number" && cols > 0 && cols < MIN_TERMINAL_WIDTH) return false;
+    return true;
+  };
+
+  const desiredTickMs = (): number | null => {
+    if (!isRailVisible()) return null;
+    const isBusy = state.working || hasRunningSubagent(state);
+    if (animEnabled) return isBusy ? busyTickMs : idleTickMs;
+    if (hasRunningSubagent(state)) return subagentTickMs;
+    if (state.activeTab === "hw") return HW_POLL_MS;
+    return null;
+  };
+
+  const stopTicker = (): void => {
+    if (tickTimer !== undefined) {
+      clearTimeout(tickTimer);
+      tickTimer = undefined;
+    }
+  };
+
+  const requestRepaint = (): void => {
+    stateVersion += 1;
+    cache = undefined;
+    if (!isRailVisible() || !capturedTui) return;
+    try {
+      capturedTui.requestRender();
+    } catch {
+      // Never break the session on a render request failure.
+    }
+  };
+
+  // ---- Per-tab async cached loaders ----
+
+  const refreshGitTab = (cwd: string | undefined, force = false): void => {
+    if (gitTabInFlight) return;
+    const t = now();
+    if (!force && state.gitTab?.loadedAt && t - state.gitTab.loadedAt < GIT_POLL_MS) return;
+    gitTabInFlight = true;
+    void readGitTab(cwd, state.gitTab, { forcePrs: force, now: t })
+      .then((data) => {
+        state.gitTab = data;
+        if (data.inRepo) {
+          state.branch = data.branch;
+          state.dirtyCount = data.dirtyCount;
+        }
+        requestRepaint();
+      })
+      .catch(() => {
+        // Ignore git tab errors.
+      })
+      .finally(() => {
+        gitTabInFlight = false;
+      });
+  };
+
+  const refreshHwTab = (force = false): void => {
+    if (hwInFlight) return;
+    const t = now();
+    if (!force && state.hwTab?.loadedAt && t - state.hwTab.loadedAt < HW_POLL_MS) return;
+    hwInFlight = true;
+    void readHwTab(state.hwTab, t)
+      .then((data) => {
+        state.hwTab = data;
+        requestRepaint();
+      })
+      .catch(() => {
+        // Ignore hw errors.
+      })
+      .finally(() => {
+        hwInFlight = false;
+      });
+  };
+
+  const refreshForgeTab = (cwd: string | undefined, force = false): void => {
+    if (forgeInFlight) return;
+    const t = now();
+    if (!force && state.forgeTab?.loadedAt && t - state.forgeTab.loadedAt < FORGE_POLL_MS) return;
+    forgeInFlight = true;
+    void readForgeTab(cwd, env, t)
+      .then((data) => {
+        state.forgeTab = data;
+        requestRepaint();
+      })
+      .catch(() => {
+        // Ignore forge errors.
+      })
+      .finally(() => {
+        forgeInFlight = false;
+      });
+  };
+
+  const refreshEddTab = (cwd: string | undefined, force = false): void => {
+    if (eddInFlight) return;
+    const t = now();
+    if (!force && state.eddTab?.loadedAt && t - state.eddTab.loadedAt < EDD_POLL_MS) return;
+    eddInFlight = true;
+    void readEddTab(cwd, t)
+      .then((data) => {
+        state.eddTab = data;
+        requestRepaint();
+      })
+      .catch(() => {
+        // Ignore edd errors.
+      })
+      .finally(() => {
+        eddInFlight = false;
+      });
+  };
+
+  const refreshModelsTab = (ctx: PiCtx | undefined, force = false): void => {
+    if (modelsInFlight) return;
+    const t = now();
+    if (!force && state.modelsTab?.loadedAt && t - state.modelsTab.loadedAt < MODELS_POLL_MS) return;
+    modelsInFlight = true;
+    const avail = ctx?.modelRegistry?.getAvailable?.() ?? [];
+    const fallbackIds = avail
+      .map((m) => (m.provider === "cliproxy" ? m.id : m.provider && m.id ? `${m.provider}/${m.id}` : m.id))
+      .filter((x): x is string => Boolean(x));
+    void readModelsTab(fallbackIds, t)
+      .then((data) => {
+        state.modelsTab = data;
+        requestRepaint();
+      })
+      .catch(() => {
+        // Ignore models errors.
+      })
+      .finally(() => {
+        modelsInFlight = false;
+      });
+  };
+
+  const refreshOrqTab = (force = false): void => {
+    if (orqInFlight) return;
+    const t = now();
+    if (!force && state.orqTab?.loadedAt && t - state.orqTab.loadedAt < ORQ_POLL_MS) return;
+    orqInFlight = true;
+    void readOrqTab(t)
+      .then((data) => {
+        state.orqTab = data;
+        requestRepaint();
+      })
+      .catch(() => {
+        // Ignore orq errors.
+      })
+      .finally(() => {
+        orqInFlight = false;
+      });
+  };
+
+  const refreshActiveTab = (ctx: PiCtx | undefined, force = false): void => {
+    switch (state.activeTab) {
+      case "git":
+        refreshGitTab(ctx?.cwd, force);
+        break;
+      case "hw":
+        refreshHwTab(force);
+        break;
+      case "forge":
+        refreshForgeTab(ctx?.cwd, force);
+        break;
+      case "edd":
+        refreshEddTab(ctx?.cwd, force);
+        break;
+      case "modelos":
+        refreshModelsTab(ctx, force);
+        break;
+      case "orq":
+        refreshOrqTab(force);
+        break;
+      case "magi":
+      default:
+        if (force) refreshGit(ctx?.cwd);
+        break;
+    }
+  };
+
+  const scheduleTick = (): void => {
+    stopTicker();
+    const interval = desiredTickMs();
+    if (interval === null) return;
+    tickTimer = setTimeout(() => {
+      tickTimer = undefined;
+      if (!isRailVisible()) {
+        stopTicker();
+        return;
+      }
+      if (animEnabled) state.frame += 1;
+      if (state.activeTab !== "magi") {
+        refreshActiveTab(activeCtx, false);
+      }
+      requestRepaint();
+      scheduleTick();
+    }, interval);
+    tickTimer.unref?.();
+  };
+
+  const syncTicker = (): void => {
+    const interval = desiredTickMs();
+    if (interval === null) {
+      stopTicker();
+      return;
+    }
+    if (tickTimer === undefined) {
+      scheduleTick();
+    }
+  };
+
+  const resetTickerSpeed = (): void => {
+    stopTicker();
+    scheduleTick();
+  };
 
   const sidebarComponent: ComponentLike = {
     render(width: number): readonly string[] {
+      // Resume animation timer automatically if terminal widened back >= MIN_TERMINAL_WIDTH.
+      if (mounted && enabled && tickTimer === undefined && desiredTickMs() !== null) {
+        syncTicker();
+      }
       const rows = capturedTui?.terminal?.rows;
       const currentNow = now();
-      const secBucket = shouldTick() ? Math.floor(currentNow / 1000) : undefined;
+      const secBucket = hasRunningSubagent(state) || (animEnabled && state.working) ? Math.floor(currentNow / 1000) : undefined;
       if (
         cache &&
         cache.width === width &&
@@ -1694,43 +1931,6 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     },
   };
 
-  const stopSubagentTicker = (): void => {
-    if (subagentTimer !== undefined) {
-      clearInterval(subagentTimer);
-      subagentTimer = undefined;
-    }
-  };
-
-  const requestRepaint = (): void => {
-    stateVersion += 1;
-    cache = undefined;
-    if (!mounted || !capturedTui) return;
-    const cols = capturedTui.terminal?.columns;
-    if (typeof cols === "number" && cols > 0 && cols < MIN_TERMINAL_WIDTH) return;
-    try {
-      capturedTui.requestRender();
-    } catch {
-      // Never break the session on a render request failure.
-    }
-  };
-
-  const syncSubagentTicker = (): void => {
-    if (!mounted || !enabled || !shouldTick()) {
-      stopSubagentTicker();
-      return;
-    }
-    if (subagentTimer !== undefined) return;
-    subagentTimer = setInterval(() => {
-      if (!mounted || !enabled || !shouldTick()) {
-        stopSubagentTicker();
-        return;
-      }
-      if (animEnabled) state.frame += 1;
-      requestRepaint();
-    }, subagentTickMs);
-    subagentTimer.unref?.();
-  };
-
   const captureTui = (ctx: PiCtx): ViewportTUILike | undefined => {
     if (!runtime || !ctx?.ui?.setWidget) return undefined;
     let found: unknown;
@@ -1751,7 +1951,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       originalRoot = undefined;
       mountedWrapper = undefined;
       mounted = false;
-      stopSubagentTicker();
+      stopTicker();
       return undefined;
     }
     if (found !== capturedTui) {
@@ -1759,17 +1959,17 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       originalRoot = undefined;
       mountedWrapper = undefined;
       mounted = false;
-      stopSubagentTicker();
+      stopTicker();
     } else if (mounted && mountedWrapper && found.layoutRoot !== mountedWrapper) {
       mounted = false;
       mountedWrapper = undefined;
-      stopSubagentTicker();
+      stopTicker();
     }
     return capturedTui;
   };
 
   const unmount = (ctx?: PiCtx): void => {
-    stopSubagentTicker();
+    stopTicker();
     if (ctx) captureTui(ctx);
     if (!capturedTui) {
       mounted = false;
@@ -1811,7 +2011,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     originalRoot = baseRoot;
 
     if (mounted && mountedWrapper && tui.layoutRoot === mountedWrapper) {
-      syncSubagentTicker();
+      syncTicker();
       return true;
     }
 
@@ -1831,7 +2031,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       tui.setLayoutRoot(wrapper);
       mountedWrapper = wrapper;
       mounted = true;
-      syncSubagentTicker();
+      syncTicker();
       return true;
     } catch {
       return false;
@@ -1930,6 +2130,85 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     resetPhases(state);
   };
 
+  const switchTab = (nextTab: RailTabId, ctx?: PiCtx, notify = false): void => {
+    if (ctx) activeCtx = ctx;
+    state.activeTab = nextTab;
+    state.modelsScroll = 0;
+    refreshActiveTab(activeCtx, false);
+    resetTickerSpeed();
+    requestRepaint();
+    if (notify) {
+      const def = RAIL_TABS.find((t) => t.id === nextTab);
+      activeCtx?.ui?.notify?.(`NERV rail · pestaña ${def?.hotkey ?? ""} ${def?.label ?? nextTab.toUpperCase()}`, "info");
+    }
+  };
+
+  const applyModelChoice = async (targetId: string, ctx: PiCtx): Promise<void> => {
+    const cleaned = targetId.trim();
+    if (!cleaned) return;
+    const found = resolveRegistryModel(ctx, cleaned);
+    if (found && typeof pi.setModel === "function") {
+      try {
+        const ok = await pi.setModel(found);
+        if (ok) {
+          state.model = shortModel(found.id ?? found.name);
+          state.provider = found.provider;
+          requestRepaint();
+          ctx.ui?.notify?.(`Modelo cambiado a ${found.provider ? `${found.provider}/` : ""}${found.id ?? cleaned}.`, "info");
+          return;
+        }
+        ctx.ui?.notify?.(
+          `Sin credenciales para ${found.provider ? `${found.provider}/` : ""}${found.id ?? cleaned}. Usá: /model ${found.provider ? `${found.provider}/` : ""}${found.id ?? cleaned}`,
+          "warning",
+        );
+        return;
+      } catch {
+        // Fallback to showing /model hint below.
+      }
+    }
+    const hintCmd = cleaned.startsWith("cliproxy/") ? `/model ${cleaned}` : `/model cliproxy/${cleaned}`;
+    ctx.ui?.notify?.(`Para cambiar a ese modelo usá: ${hintCmd}`, "info");
+  };
+
+  const openModelPicker = async (ctx: PiCtx): Promise<void> => {
+    activeCtx = ctx;
+    if (!state.modelsTab || state.modelsTab.ids.length === 0) {
+      const avail = ctx.modelRegistry?.getAvailable?.() ?? [];
+      const fallbackIds = avail
+        .map((m) => (m.provider === "cliproxy" ? m.id : m.provider && m.id ? `${m.provider}/${m.id}` : m.id))
+        .filter((x): x is string => Boolean(x));
+      try {
+        state.modelsTab = await readModelsTab(fallbackIds, now());
+        requestRepaint();
+      } catch {
+        // continue with empty
+      }
+    }
+    const groups = state.modelsTab?.groups ?? [];
+    if (groups.length === 0) {
+      ctx.ui?.notify?.("No hay modelos disponibles en CPAM ni en el registry de pi.", "warning");
+      return;
+    }
+    if (typeof ctx.ui?.select !== "function") {
+      ctx.ui?.notify?.("Usá /rail model <id> para elegir un modelo.", "info");
+      return;
+    }
+    const items: string[] = [];
+    const lookup = new Map<string, string>();
+    for (const grp of groups) {
+      for (const id of grp.models) {
+        const dim = modelDimReason(id);
+        const label = `[${grp.label}] ${id}${dim ? ` (${dim})` : ""}`;
+        items.push(label);
+        lookup.set(label, id);
+      }
+    }
+    const picked = await ctx.ui.select("NERV · Elegir modelo (CPAM / pi)", items);
+    if (!picked) return;
+    const modelId = lookup.get(picked) ?? picked;
+    await applyModelChoice(modelId, ctx);
+  };
+
   const busEvents = [
     "subagent:async-started",
     "subagent:async-complete",
@@ -1942,12 +2221,66 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     for (const eventName of busEvents) {
       const unsub = pi.events.on(eventName, (data) => {
         if (applySubagentBusEvent(state, eventName, data, now())) {
-          syncSubagentTicker();
+          resetTickerSpeed();
           requestRepaint();
         }
       });
       if (typeof unsub === "function") unsubscribes.push(unsub);
     }
+  }
+
+  // ---- Keyboard shortcuts (Alt+1..7, Alt+[/], Alt+M, Alt+PageUp/PageDown) ----
+  if (typeof pi.registerShortcut === "function") {
+    for (const tab of RAIL_TABS) {
+      pi.registerShortcut(`alt+${tab.hotkey}`, {
+        description: `NERV rail: pestaña ${tab.label}`,
+        handler: (ctx) => {
+          switchTab(tab.id, ctx, false);
+        },
+      });
+    }
+    pi.registerShortcut("alt+]", {
+      description: "NERV rail: pestaña siguiente",
+      handler: (ctx) => {
+        const idx = RAIL_TAB_IDS.indexOf(state.activeTab);
+        const next = RAIL_TAB_IDS[(idx + 1) % RAIL_TAB_IDS.length];
+        switchTab(next, ctx, false);
+      },
+    });
+    pi.registerShortcut("alt+[", {
+      description: "NERV rail: pestaña anterior",
+      handler: (ctx) => {
+        const idx = RAIL_TAB_IDS.indexOf(state.activeTab);
+        const prev = RAIL_TAB_IDS[(idx - 1 + RAIL_TAB_IDS.length) % RAIL_TAB_IDS.length];
+        switchTab(prev, ctx, false);
+      },
+    });
+    pi.registerShortcut("alt+m", {
+      description: "NERV rail: elegir modelo CPAM",
+      handler: async (ctx) => {
+        await openModelPicker(ctx);
+      },
+    });
+    pi.registerShortcut("alt+pageDown", {
+      description: "NERV rail: bajar lista de modelos",
+      handler: (ctx) => {
+        activeCtx = ctx;
+        if (state.activeTab === "modelos") {
+          state.modelsScroll += 8;
+          requestRepaint();
+        }
+      },
+    });
+    pi.registerShortcut("alt+pageUp", {
+      description: "NERV rail: subir lista de modelos",
+      handler: (ctx) => {
+        activeCtx = ctx;
+        if (state.activeTab === "modelos") {
+          state.modelsScroll = Math.max(0, state.modelsScroll - 8);
+          requestRepaint();
+        }
+      },
+    });
   }
 
   const persistWithNotice = (ctx: PiCtx, okMessage: string, okLevel: "info" | "warning" = "info"): void => {
@@ -1963,10 +2296,13 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
   };
 
   pi.registerCommand?.("rail", {
-    description: "Barra lateral NERV (/rail on|off|toggle|tema eva01|eva00|eva02|eva08|mark06|auto|anim on|off|herdr on|off).",
+    description:
+      "Barra lateral NERV (/rail on|off|toggle|tab <magi|git|hw|forge|edd|modelos|orq>|model [id]|refresh|tema <unidad>|anim on|off|herdr on|off).",
     handler: async (args, ctx) => {
       activeCtx = ctx;
-      const parts = (args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const rawArgs = (args ?? "").trim();
+      const parts = rawArgs.toLowerCase().split(/\s+/).filter(Boolean);
+      const rawParts = rawArgs.split(/\s+/).filter(Boolean);
       const sub = parts[0] ?? "";
 
       if (sub === "on") {
@@ -1974,6 +2310,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
         config = { ...config, enabled: true };
         syncMetrics(ctx);
         const ok = await mount(ctx);
+        refreshActiveTab(ctx, false);
         requestRepaint();
         persistWithNotice(
           ctx,
@@ -1999,6 +2336,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
         if (enabled) {
           syncMetrics(ctx);
           const ok = await mount(ctx);
+          refreshActiveTab(ctx, false);
           requestRepaint();
           persistWithNotice(
             ctx,
@@ -2009,6 +2347,58 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           unmount(ctx);
           persistWithNotice(ctx, "NERV rail desactivada.");
         }
+        return;
+      }
+
+      if (sub === "tab") {
+        const target = resolveRailTab(parts[1]);
+        if (!target) {
+          ctx.ui?.notify?.(
+            `Pestaña activa: ${state.activeTab}. Disponibles: ${RAIL_TAB_IDS.join(" | ")} (atajos: alt+1..7, alt+[ / alt+])`,
+            parts[1] ? "warning" : "info",
+          );
+          return;
+        }
+        switchTab(target, ctx, true);
+        return;
+      }
+
+      // Direct tab shorthand: `/rail git`, `/rail hw`, `/rail edd`, etc. (but not `/rail model <id>`)
+      if (sub && sub !== "model" && sub !== "tema" && sub !== "theme" && sub !== "anim" && sub !== "herdr" && sub !== "herdr-off" && sub !== "refresh" && sub !== "scroll") {
+        const directTab = resolveRailTab(sub);
+        if (directTab) {
+          switchTab(directTab, ctx, true);
+          return;
+        }
+      }
+
+      if (sub === "model") {
+        const query = rawParts.slice(1).join(" ").trim();
+        if (!query) {
+          await openModelPicker(ctx);
+          return;
+        }
+        await applyModelChoice(query, ctx);
+        return;
+      }
+
+      if (sub === "refresh") {
+        refreshActiveTab(ctx, true);
+        ctx.ui?.notify?.(`Refrescando pestaña ${state.activeTab.toUpperCase()}…`, "info");
+        return;
+      }
+
+      if (sub === "scroll") {
+        const dir = parts[1] ?? "";
+        if (dir === "down" || dir === "+") state.modelsScroll += 8;
+        else if (dir === "up" || dir === "-") state.modelsScroll = Math.max(0, state.modelsScroll - 8);
+        else if (dir === "top" || dir === "0") state.modelsScroll = 0;
+        else if (/^\d+$/.test(dir)) state.modelsScroll = Number(dir);
+        else {
+          ctx.ui?.notify?.("Uso: /rail scroll up|down|top|<N>", "info");
+          return;
+        }
+        requestRepaint();
         return;
       }
 
@@ -2046,8 +2436,9 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           return;
         }
         animEnabled = flag;
+        state.animEnabled = flag;
         config = { ...config, anim: flag };
-        syncSubagentTicker();
+        resetTickerSpeed();
         requestRepaint();
         persistWithNotice(ctx, `Animación NERV: ${flag ? "on" : "off"}.`);
         return;
@@ -2093,7 +2484,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           : "";
       const modeNote = !isMountedNow && enabled ? " (inactiva: requiere fullscreen)" : "";
       ctx.ui?.notify?.(
-        `NERV rail: ${enabled ? "on" : "off"}${narrowNote}${modeNote} · unidad: ${NERV_THEMES[state.nervTheme].label} · anim: ${animEnabled ? "on" : "off"} · herdr auto-off: ${config.autoOffInHerdr ? "on" : "off"}\nUso: /rail on|off|toggle|tema <eva01|eva00|eva02|eva08|mark06|auto>|anim on|off|herdr on|off`,
+        `NERV rail: ${enabled ? "on" : "off"}${narrowNote}${modeNote} · tab: ${state.activeTab} · unidad: ${NERV_THEMES[state.nervTheme].label} · anim: ${animEnabled ? "on" : "off"} · herdr auto-off: ${config.autoOffInHerdr ? "on" : "off"}\nUso: /rail on|off|toggle|tab <${RAIL_TAB_IDS.join("|")}>|model [id]|refresh|tema <${NERV_THEME_IDS.join("|")}|auto>|anim on|off|herdr on|off`,
         "info",
       );
     },
@@ -2104,8 +2495,10 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     config = readRailConfig(configPath);
     enabled = resolveInitialEnabled(config, env);
     animEnabled = resolveAnimEnabled(config, env);
+    state.animEnabled = animEnabled;
     resetSessionData();
     state.nervTheme = resolveNervTheme(config, env, sharedThemePath);
+    if (config.tab) state.activeTab = config.tab;
     syncMetrics(ctx);
     if (enabled) {
       await mount(ctx);
@@ -2114,6 +2507,9 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     }
     requestRepaint();
     refreshGit(ctx?.cwd);
+    if (state.activeTab !== "magi") {
+      refreshActiveTab(ctx, false);
+    }
   });
 
   pi.on("model_select", (_event, ctx) => {
@@ -2159,7 +2555,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     ensureMounted(ctx);
     state.working = true;
     state.turnStartedAt = now();
-    syncSubagentTicker();
+    resetTickerSpeed();
     requestRepaint();
   });
 
@@ -2180,7 +2576,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
         startedAt: now(),
         source: "tool",
       });
-      syncSubagentTicker();
+      resetTickerSpeed();
     }
 
     upsertTool(state, {
@@ -2239,7 +2635,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       if (!hasRunningBusSubagent) {
         finishActivePhase(state, failed);
       }
-      syncSubagentTicker();
+      resetTickerSpeed();
     }
 
     syncMetrics(ctx);
@@ -2247,6 +2643,8 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
 
     if (toolName === "bash" || isEditToolName(toolName) || toolName === "subagent") {
       refreshGit(ctx?.cwd);
+      if (state.activeTab === "git") refreshGitTab(ctx?.cwd, false);
+      if (state.activeTab === "edd") refreshEddTab(ctx?.cwd, false);
     }
   });
 
@@ -2262,21 +2660,21 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     state.working = false;
     state.turnStartedAt = undefined;
     syncMetrics(ctx);
-    syncSubagentTicker();
+    resetTickerSpeed();
     requestRepaint();
     refreshGit(ctx?.cwd);
   });
 
   pi.on("session_before_switch", (_event, ctx) => {
     activeCtx = ctx;
-    stopSubagentTicker();
+    stopTicker();
     resetSessionData();
     requestRepaint();
   });
 
   pi.on("session_shutdown", (event, ctx) => {
     activeCtx = ctx;
-    stopSubagentTicker();
+    stopTicker();
     const reason = (event as { reason?: string } | undefined)?.reason;
     if (!reason || reason === "quit") {
       unmount(ctx);

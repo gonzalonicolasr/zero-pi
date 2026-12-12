@@ -10,22 +10,46 @@ import register, {
   MIN_TERMINAL_WIDTH,
   NERV_THEMES,
   RAIL_ROOT_MARKER,
+  RAIL_TABS,
+  RAIL_TAB_IDS,
   applySubagentBusEvent,
+  classifyCheckRollup,
+  cleanCpuModel,
+  computeCommitStats,
   createRailState,
   createUsageTracker,
+  eddActiveSlug,
+  eddCounts,
   effortLevelIndex,
   finishActivePhase,
   formatDuration,
   formatTokens,
   formatUsd,
+  groupCpamModels,
   isForgeInput,
+  isGitHubRemote,
   markPhaseActive,
+  modelDimReason,
+  parseCommitDays,
+  parseCpamModelsPayload,
+  parseEddBacklog,
+  parseEddJsonl,
+  parseEddStory,
+  parseGhPrs,
+  parseGitLog,
   parseGitPorcelainStatus,
+  parseGitStatusPorcelain2,
+  parseMeminfo,
+  parseNvidiaSmiCsv,
+  parseOrqEstado,
+  parseZeroJsonForForge,
   phaseFromSubagentArgs,
+  pushHistorySample,
   readRailConfig,
   renderRail,
   resolveInitialEnabled,
   resolveNervTheme,
+  resolveRailTab,
   shortModel,
   subagentNameFromArgs,
   toolLabel,
@@ -36,6 +60,7 @@ import register, {
   type HStackEntry,
   type PiTuiRuntime,
   type RailTheme,
+  type RegisterOptions,
   type ViewportTUILike,
 } from "./zero-rail.ts";
 import { stripAnsi, visibleWidth } from "./zero-tui-layout.ts";
@@ -56,11 +81,13 @@ class FakeHStack implements ComponentLike {
 interface FakeHarness {
   handlers: Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>;
   commands: Map<string, (args: string, ctx: unknown) => Promise<void> | void>;
+  shortcuts: Map<string, (ctx: unknown) => Promise<void> | void>;
   busListeners: Map<string, Array<(data: unknown) => void>>;
   emitBus: (event: string, data: unknown) => void;
   originalRoot: ComponentLike;
   tui: ViewportTUILike & { isViewport: boolean; renderRequests: number; layoutHistory: Array<ComponentLike | undefined> };
   notifications: Array<{ message: string; level?: string }>;
+  setModelCalls: Array<{ id?: string; provider?: string }>;
   widgets: Map<string, unknown>;
   themeCalls: Array<{ role: string; text: string }>;
   ctx: {
@@ -69,11 +96,16 @@ interface FakeHarness {
     model: { id: string; provider: string; contextWindow: number };
     thinkingLevel: string;
     sessionManager: { getEntries: () => unknown[]; getSessionId: () => string };
+    modelRegistry: {
+      find: (provider: string, id: string) => { id: string; provider: string } | undefined;
+      getAvailable: () => Array<{ id: string; provider: string }>;
+    };
     getContextUsage: () => { tokens: number; contextWindow: number };
     ui: {
       theme: RailTheme;
       setWidget: (key: string, content: unknown) => void;
       notify: (message: string, level?: string) => void;
+      select: (title: string, items: string[]) => Promise<string | undefined>;
     };
   };
   runtime: PiTuiRuntime;
@@ -82,6 +114,9 @@ interface FakeHarness {
   advanceClock: (ms: number) => void;
   setEntries: (entries: unknown[]) => void;
   setBranch: (branch: string | undefined) => void;
+  setSelectChoice: (fn: (items: string[]) => string | undefined) => void;
+  setModelResult: (ok: boolean) => void;
+  setAvailableModels: (models: Array<{ id: string; provider: string }>) => void;
   swapTui: (next: ViewportTUILike & { isViewport: boolean; renderRequests: number; layoutHistory: Array<ComponentLike | undefined> }) => void;
 }
 
@@ -92,12 +127,21 @@ function createHarness(opts: {
   mode?: string;
   env?: NodeJS.ProcessEnv;
   branch?: string;
+  registerOptions?: Partial<RegisterOptions>;
 } = {}): FakeHarness {
   const dir = mkdtempSync(join(tmpdir(), "zero-rail-test-"));
   const configPath = join(dir, "zero-rail.json");
   let clock = 1_000_000;
   let entries: unknown[] = [];
   let branch: string | undefined = opts.branch ?? "orq/pi-barra-derecha";
+  let selectFn: (items: string[]) => string | undefined = (items) => items[0];
+  let setModelOk = true;
+  let availableModels: Array<{ id: string; provider: string }> = [
+    { id: "claude-opus-5-5", provider: "cliproxy" },
+    { id: "claude-sonnet-5", provider: "cliproxy" },
+    { id: "ag7/gemini-3.1-flash-lite", provider: "cliproxy" },
+    { id: "claude-opus-4-7", provider: "anthropic" },
+  ];
 
   const originalRoot: ComponentLike = {
     render: (w) => [`root:${w}`],
@@ -127,8 +171,10 @@ function createHarness(opts: {
 
   const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
   const commands = new Map<string, (args: string, ctx: unknown) => Promise<void> | void>();
+  const shortcuts = new Map<string, (ctx: unknown) => Promise<void> | void>();
   const busListeners = new Map<string, Array<(data: unknown) => void>>();
   const notifications: Array<{ message: string; level?: string }> = [];
+  const setModelCalls: Array<{ id?: string; provider?: string }> = [];
   const widgets = new Map<string, unknown>();
   const themeCalls: Array<{ role: string; text: string }> = [];
 
@@ -151,6 +197,14 @@ function createHarness(opts: {
       getEntries: () => entries,
       getSessionId: () => "sess-1",
     },
+    modelRegistry: {
+      find(provider: string, id: string) {
+        return availableModels.find((m) => m.provider === provider && m.id === id);
+      },
+      getAvailable() {
+        return availableModels;
+      },
+    },
     getContextUsage: () => ({ tokens: 50_000, contextWindow: 200_000 }),
     ui: {
       theme,
@@ -167,6 +221,9 @@ function createHarness(opts: {
       notify(message: string, level?: string) {
         notifications.push({ message, level });
       },
+      async select(_title: string, items: string[]) {
+        return selectFn(items);
+      },
     },
   };
 
@@ -176,6 +233,13 @@ function createHarness(opts: {
     },
     registerCommand(name: string, def: { description: string; handler: (args: string, ctx: unknown) => Promise<void> | void }) {
       commands.set(name, def.handler);
+    },
+    registerShortcut(shortcut: string, def: { description: string; handler: (ctx: unknown) => Promise<void> | void }) {
+      shortcuts.set(shortcut, def.handler);
+    },
+    async setModel(model: { id?: string; provider?: string }) {
+      setModelCalls.push(model);
+      return setModelOk;
     },
     getThinkingLevel() {
       return ctx.thinkingLevel;
@@ -201,11 +265,13 @@ function createHarness(opts: {
     env: opts.env ?? {},
     now: () => clock,
     readGitBranch: async () => branch,
+    ...(opts.registerOptions ?? {}),
   });
 
   return {
     handlers,
     commands,
+    shortcuts,
     busListeners,
     emitBus(event: string, data: unknown) {
       for (const fn of busListeners.get(event) ?? []) fn(data);
@@ -215,6 +281,7 @@ function createHarness(opts: {
       return currentTui;
     },
     notifications,
+    setModelCalls,
     widgets,
     themeCalls,
     ctx,
@@ -229,6 +296,15 @@ function createHarness(opts: {
     },
     setBranch: (next: string | undefined) => {
       branch = next;
+    },
+    setSelectChoice: (fn) => {
+      selectFn = fn;
+    },
+    setModelResult: (ok) => {
+      setModelOk = ok;
+    },
+    setAvailableModels: (models) => {
+      availableModels = models;
     },
     swapTui: (next) => {
       currentTui = next;
@@ -674,7 +750,7 @@ test("M1: running subagent duration advances across renders and ticks every 1s o
   }
 });
 
-test("M1: 1s ticker requests repaints only while a subagent is running and stops when idle", async () => {
+test("M1: with anim off, 1s ticker requests repaints only while a subagent is running and stops when idle", async () => {
   const dir = mkdtempSync(join(tmpdir(), "zero-rail-tick-"));
   const configPath = join(dir, "zero-rail.json");
   let clock = 5_000;
@@ -704,12 +780,19 @@ test("M1: 1s ticker requests repaints only while a subagent is running and stops
   try {
     register(
       { on: (ev, fn) => { handlers.set(ev, fn as never); } },
-      { tuiRuntime: runtime, configPath, env: {}, now: () => clock, readGitBranch: async () => undefined, subagentTickMs: 25 } as never,
+      {
+        tuiRuntime: runtime,
+        configPath,
+        env: { ZERO_RAIL_ANIM: "off" },
+        now: () => clock,
+        readGitBranch: async () => undefined,
+        subagentTickMs: 25,
+      } as never,
     );
     await handlers.get("session_start")!({}, ctx);
     const idleBefore = tui.renderRequests;
     await new Promise((r) => setTimeout(r, 70));
-    assert.equal(tui.renderRequests, idleBefore, "sin subagentes no hay ticks");
+    assert.equal(tui.renderRequests, idleBefore, "con anim off y sin subagentes no hay ticks");
 
     handlers.get("tool_execution_start")!(
       { toolCallId: "t1", toolName: "subagent", args: { agent: "worker" } },
@@ -1032,4 +1115,565 @@ test("NERV: 3 consecutive tool errors trigger PATTERN BLUE and bash success clea
   } finally {
     h.cleanup();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Continuous idle animation & single-timer pause/resume
+// ---------------------------------------------------------------------------
+
+test("NERV anim: neon ribbons and MAGI triad animate continuously in idle, faster when busy, and stop on anim off / rail off / narrow", async () => {
+  const h = createHarness({
+    isViewport: true,
+    columns: 140,
+    rows: 40,
+    registerOptions: { idleTickMs: 35, busyTickMs: 12 },
+  });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    const wrapper = h.tui.layoutRoot as unknown as FakeHStack;
+    const sidebar = wrapper.entries[1].component;
+
+    const frameA = sidebar.render(DEFAULT_RAIL_WIDTH).join("\n");
+    const idleStart = h.tui.renderRequests;
+    await new Promise((r) => setTimeout(r, 95));
+    const idleTicks = h.tui.renderRequests - idleStart;
+    const frameB = sidebar.render(DEFAULT_RAIL_WIDTH).join("\n");
+    assert.ok(idleTicks >= 1, `en espera anima (ticks=${idleTicks})`);
+    assert.notEqual(frameA, frameB, "los frames cambian en espera (cintas/tríada)");
+
+    // Operating ticks faster than idle
+    h.handlers.get("agent_start")!({}, h.ctx);
+    const busyStart = h.tui.renderRequests;
+    await new Promise((r) => setTimeout(r, 95));
+    const busyTicks = h.tui.renderRequests - busyStart;
+    assert.ok(busyTicks > idleTicks, `operando (${busyTicks}) anima más rápido que en espera (${idleTicks})`);
+    h.handlers.get("agent_end")!({}, h.ctx);
+
+    // Narrow (<110 cols) pauses timer
+    h.tui.terminal.columns = 90;
+    await new Promise((r) => setTimeout(r, 50));
+    const narrowStart = h.tui.renderRequests;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(h.tui.renderRequests, narrowStart, "frena el timer cuando está oculto (<110 cols)");
+
+    // Widening back >= 110 cols resumes on render
+    h.tui.terminal.columns = 140;
+    sidebar.render(DEFAULT_RAIL_WIDTH);
+    const resumedStart = h.tui.renderRequests;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.ok(h.tui.renderRequests > resumedStart, "retoma animación al volver a >=110 cols");
+
+    // /rail anim off stops timer
+    await h.commands.get("rail")!("anim off", h.ctx);
+    const animOffStart = h.tui.renderRequests;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(h.tui.renderRequests, animOffStart, "/rail anim off detiene el timer");
+
+    // Re-enable anim, then /rail off stops timer
+    await h.commands.get("rail")!("anim on", h.ctx);
+    await h.commands.get("rail")!("off", h.ctx);
+    const railOffStart = h.tui.renderRequests;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(h.tui.renderRequests, railOffStart, "/rail off detiene el timer");
+  } finally {
+    await h.handlers.get("session_shutdown")!({ reason: "quit" }, h.ctx);
+    h.cleanup();
+  }
+});
+
+test("NERV anim: MAGI triad sweeps across MELCHIOR/BALTHASAR/CASPER in idle and freezes when animEnabled=false", () => {
+  const s = createRailState();
+  s.animEnabled = true;
+  s.frame = 0;
+  const f0 = stripAnsi(renderRail(s, DEFAULT_RAIL_WIDTH, { rows: 36 }).join("\n"));
+  s.frame = 4;
+  const f4 = stripAnsi(renderRail(s, DEFAULT_RAIL_WIDTH, { rows: 36 }).join("\n"));
+  assert.match(f0, /◇ 承認/);
+  assert.notEqual(f0, f4, "la tríada y las cintas avanzan entre frames en espera");
+
+  s.animEnabled = false;
+  const frozen = stripAnsi(renderRail(s, DEFAULT_RAIL_WIDTH, { rows: 36 }).join("\n"));
+  assert.doesNotMatch(frozen, /◇ 承認/);
+});
+
+// ---------------------------------------------------------------------------
+// Tab switching: shortcuts (Alt+1..7, Alt+[/]) & /rail tab <name>
+// ---------------------------------------------------------------------------
+
+test("NERV tabs: resolveRailTab maps ids, numbers, and aliases; shortcuts and /rail tab switch tabs", async () => {
+  assert.equal(resolveRailTab("1"), "magi");
+  assert.equal(resolveRailTab("magi"), "magi");
+  assert.equal(resolveRailTab("2"), "git");
+  assert.equal(resolveRailTab("3"), "hw");
+  assert.equal(resolveRailTab("hardware"), "hw");
+  assert.equal(resolveRailTab("4"), "forge");
+  assert.equal(resolveRailTab("5"), "edd");
+  assert.equal(resolveRailTab("0"), "edd");
+  assert.equal(resolveRailTab("6"), "modelos");
+  assert.equal(resolveRailTab("models"), "modelos");
+  assert.equal(resolveRailTab("7"), "orq");
+  assert.equal(resolveRailTab("unknown"), undefined);
+
+  const calls: string[] = [];
+  const h = createHarness({
+    isViewport: true,
+    columns: 160,
+    rows: 46,
+    env: { ZERO_RAIL_ANIM: "off" },
+    registerOptions: {
+      readGitTab: async () => {
+        calls.push("git");
+        return {
+          inRepo: true,
+          branch: "orq/nerv-pi-tabs",
+          upstream: "origin/main",
+          ahead: 2,
+          behind: 0,
+          dirtyCount: 1,
+          commits: [{ hash: "2f87ad3", subject: "zero-rail NERV", rel: "1h", author: "Gon" }],
+          commitDays: { "2026-12-12": 4 },
+          prs: [{ number: 42, title: "NERV tabs", isDraft: false, reviewDecision: "APPROVED", checkState: "ok", author: "gon" }],
+          prsLoaded: true,
+          loadedAt: 1_000_000,
+        };
+      },
+      readHwTab: async () => {
+        calls.push("hw");
+        return {
+          cpu: { model: "Ryzen 9 5900X", cores: 12, pct: 28 },
+          ram: { usedGb: 18.4, totalGb: 47, pct: 39 },
+          gpu: { name: "RTX 3090", util: 45, temp: 51, vramUsedGb: 3.1, vramTotalGb: 24, vramPct: 13 },
+          host: "omarchy",
+          load: [1.2, 0.9, 0.7],
+          uptimeSec: 7200,
+          cpuHist: [15, 22, 28],
+          gpuHist: [30, 40, 45],
+          loadedAt: 1_000_000,
+        };
+      },
+      readForgeTab: async () => {
+        calls.push("forge");
+        return {
+          activeProfile: "puro-claude-diario",
+          profiles: ["mix-ahorro", "puro-claude-diario"],
+          models: { clarify: "claude-sonnet-5", build: "claude-opus-5-5" },
+          providers: {},
+          thinking: { build: "high" },
+          tddMode: "strict",
+          roundsCap: 3,
+          baseBranch: "main",
+          runs: [{ slug: "rail-tabs", artifacts: ["proposal.md", "tasks.md"], latestVerdict: "pasa" }],
+          loadedAt: 1_000_000,
+        };
+      },
+      readEddTab: async () => {
+        calls.push("edd");
+        return {
+          hasEdd: true,
+          presence: "async",
+          presenceLocal: true,
+          counts: { opened: 3, closed: 2 },
+          story: {
+            slug: "nerv-tabs",
+            title: "Pestañas NERV",
+            n: 3,
+            open: true,
+            approved: true,
+            tests: { total: 5, green: 3, sealed: 1, pending: 1 },
+            openStep: "render-hw-chart",
+            decisions: [{ id: "d1", kind: "unseal", question: "Destrabar test?" }],
+            demo: 0,
+            perito: { findings: 0, sealsOk: true, green: true },
+            presence: "async",
+          },
+          backlog: [{ n: 3, title: "Pestañas NERV", status: "open", slug: "nerv-tabs" }],
+          loadedAt: 1_000_000,
+        };
+      },
+      readModelsTab: async () => {
+        calls.push("modelos");
+        return {
+          source: "cpam",
+          ids: ["nan/qwen3-coder", "claude-opus-5-5", "ag7/gemini-3.1-flash-lite", "wibond/claude-sonnet-5"],
+          emails: { ag7: "gonza@gmail.com" },
+          groups: groupCpamModels(
+            ["nan/qwen3-coder", "claude-opus-5-5", "ag7/gemini-3.1-flash-lite", "wibond/claude-sonnet-5"],
+            { ag7: "gonza@gmail.com" },
+          ),
+          loadedAt: 1_000_000,
+        };
+      },
+      readOrqTab: async () => {
+        calls.push("orq");
+        return {
+          available: true,
+          ws: 1,
+          tema: "zero: Portar NERV a pi",
+          frentes: [{ proyecto: "zero", texto: "NERV rail tabs" }],
+          workers: [
+            {
+              nombre: "nerv-pi-tabs",
+              tipo: "coding",
+              estado: "working",
+              avance: 60,
+              avanceNota: "Implementando tests",
+              tiempo: "5 min",
+              modelo: "gemini-4-neon",
+              actividad: "",
+              teNecesita: false,
+              corte: false,
+            },
+          ],
+          tandasCount: 2,
+          lastTanda: { pedido: "Review", costo: 1.25, workers: 1 },
+          diskFreePct: 33,
+          loadedAt: 1_000_000,
+        };
+      },
+    },
+  });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    const wrapper = h.tui.layoutRoot as unknown as FakeHStack;
+    const sidebar = wrapper.entries[1].component;
+
+    // All 7 shortcut bindings + cycling + picker must be registered
+    for (const t of RAIL_TABS) {
+      assert.ok(h.shortcuts.has(`alt+${t.hotkey}`), `atajo alt+${t.hotkey} registrado`);
+    }
+    assert.ok(h.shortcuts.has("alt+]"));
+    assert.ok(h.shortcuts.has("alt+["));
+    assert.ok(h.shortcuts.has("alt+m"));
+
+    // Switch through each tab via Alt+2..7 and verify real rendered content
+    await h.shortcuts.get("alt+2")!(h.ctx);
+    await new Promise((r) => setImmediate(r));
+    const gitOut = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(gitOut, /◆2·GIT/);
+    assert.match(gitOut, /orq\/nerv-pi-tabs/);
+    assert.match(gitOut, /COMMITS/);
+    assert.match(gitOut, /#42/);
+
+    await h.shortcuts.get("alt+3")!(h.ctx);
+    await new Promise((r) => setImmediate(r));
+    const hwOut = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(hwOut, /◆3·HW/);
+    assert.match(hwOut, /Ryzen 9 5900X/);
+    assert.match(hwOut, /RTX 3090/);
+    assert.match(hwOut, /HISTORIAL EN VIVO/);
+
+    await h.shortcuts.get("alt+4")!(h.ctx);
+    await new Promise((r) => setImmediate(r));
+    const forgeOut = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(forgeOut, /◆4·FORGE/);
+    assert.match(forgeOut, /puro-claude-diario/);
+    assert.match(forgeOut, /CLARIFY/);
+    assert.match(forgeOut, /rail-tabs/);
+
+    await h.shortcuts.get("alt+5")!(h.ctx);
+    await new Promise((r) => setImmediate(r));
+    const eddOut = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(eddOut, /◆5·EDD/);
+    assert.match(eddOut, /pacto aprobado/);
+    assert.match(eddOut, /render-hw-chart/);
+    assert.match(eddOut, /DECISIONES · 1/);
+
+    await h.shortcuts.get("alt+6")!(h.ctx);
+    await new Promise((r) => setImmediate(r));
+    const mdlOut = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(mdlOut, /◆6·MODELOS/);
+    assert.match(mdlOut, /NaN/);
+    assert.match(mdlOut, /Wibond/);
+
+    await h.shortcuts.get("alt+7")!(h.ctx);
+    await new Promise((r) => setImmediate(r));
+    const orqOut = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.match(orqOut, /◆7·ORQ/);
+    assert.match(orqOut, /nerv-pi-tabs/);
+    assert.match(orqOut, /60%/);
+
+    // Cycle with alt+] wraps back to magi; alt+[ goes back to orq
+    await h.shortcuts.get("alt+]")!(h.ctx);
+    assert.match(stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n")), /◆1·MAGI/);
+    await h.shortcuts.get("alt+[")!(h.ctx);
+    assert.match(stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n")), /◆7·ORQ/);
+
+    // Switch via /rail tab <name> and shorthand /rail <name>
+    await h.commands.get("rail")!("tab git", h.ctx);
+    assert.match(stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n")), /◆2·GIT/);
+    await h.commands.get("rail")!("hw", h.ctx);
+    assert.match(stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n")), /◆3·HW/);
+
+    assert.deepEqual(calls, ["git", "hw", "forge", "edd", "modelos", "orq"]);
+  } finally {
+    await h.handlers.get("session_shutdown")!({ reason: "quit" }, h.ctx);
+    h.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Width & height invariants across all 7 tabs
+// ---------------------------------------------------------------------------
+
+test("NERV tabs: every tab respects exact width, height, and left border across narrow and wide sizes", () => {
+  const state = createRailState();
+  state.model = "claude-opus-5-5";
+  state.provider = "cliproxy";
+  state.thinkingLevel = "high";
+  state.branch = "orq/nerv-pi-tabs";
+  state.gitTab = {
+    inRepo: true,
+    branch: "orq/nerv-pi-tabs-very-long-name",
+    upstream: "origin/main",
+    ahead: 3,
+    behind: 1,
+    dirtyCount: 2,
+    commits: [{ hash: "abcdef1", subject: "Implementar pestañas NERV completas", rel: "2h", author: "Gon" }],
+    commitDays: { "2026-12-12": 5, "2026-12-11": 2 },
+    prs: [{ number: 101, title: "Feature muy larga para probar truncado", isDraft: false, reviewDecision: "APPROVED", checkState: "ok", author: "gon" }],
+    prsLoaded: true,
+  };
+  state.hwTab = {
+    cpu: { model: "Ryzen 9 5900X", cores: 12, pct: 34 },
+    ram: { usedGb: 20.5, totalGb: 47, pct: 44 },
+    gpu: { name: "RTX 3090", util: 62, temp: 55, vramUsedGb: 4.2, vramTotalGb: 24, vramPct: 18 },
+    host: "omarchy",
+    load: [1.5, 1.2, 0.8],
+    uptimeSec: 90000,
+    cpuHist: [10, 20, 30, 34],
+    gpuHist: [40, 50, 58, 62],
+  };
+  state.forgeTab = {
+    activeProfile: "puro-claude-diario",
+    profiles: ["mix-ahorro", "puro-claude-diario", "puro-codex"],
+    models: { clarify: "claude-sonnet-5", explore: "claude-sonnet-5", plan: "claude-opus-5-5", build: "claude-opus-5-5" },
+    providers: {},
+    thinking: { plan: "high", build: "high" },
+    tddMode: "strict",
+    roundsCap: 3,
+    baseBranch: "main",
+    runs: [{ slug: "my-sdd-run", artifacts: ["proposal.md"], latestVerdict: "pasa" }],
+  };
+  state.eddTab = {
+    hasEdd: true,
+    presence: "async",
+    counts: { opened: 2, closed: 1 },
+    story: {
+      slug: "s1",
+      title: "Historia larga de prueba EDD",
+      n: 2,
+      open: true,
+      approved: false,
+      tests: { total: 4, green: 2, sealed: 1, pending: 1 },
+      openStep: "test-case-one",
+      decisions: [],
+      demo: 0,
+      perito: { findings: 1, sealsOk: true, green: false },
+      presence: "async",
+    },
+    backlog: [{ n: 1, title: "Primera", status: "closed" }, { n: 2, title: "Segunda", status: "open" }],
+  };
+  state.modelsTab = {
+    source: "cpam",
+    ids: ["nan/glm5.3-flash", "claude-opus-5-5", "ag7/gemini-3.1-flash-lite", "wibond/claude-sonnet-5"],
+    emails: { ag7: "gonza@gmail.com" },
+    groups: groupCpamModels(["nan/glm5.3-flash", "claude-opus-5-5", "ag7/gemini-3.1-flash-lite", "wibond/claude-sonnet-5"], { ag7: "gonza@gmail.com" }),
+  };
+  state.orqTab = {
+    available: true,
+    ws: 1,
+    tema: "zero: Portar NERV completo a pi",
+    frentes: [{ proyecto: "zero", texto: "tabs" }],
+    workers: [{ nombre: "nerv-pi-tabs", tipo: "coding", estado: "working", avance: 50, avanceNota: "Avanzando", tiempo: "4m", modelo: "gemini-4-neon", actividad: "", teNecesita: false, corte: false }],
+    tandasCount: 3,
+    diskFreePct: 33,
+  };
+
+  for (const tabId of RAIL_TAB_IDS) {
+    state.activeTab = tabId;
+    for (const width of [20, 26, 30, DEFAULT_RAIL_WIDTH, 42]) {
+      const lines = renderRail(state, width, { rows: 40, now: Date.parse("2026-12-12T12:00:00Z") });
+      assert.equal(lines.length, 40, `tab=${tabId} width=${width} altura fija`);
+      for (const line of lines) {
+        assert.equal(visibleWidth(line), width, `tab=${tabId} width=${width}: línea midió ${visibleWidth(line)}`);
+        assert.ok(stripAnsi(line).startsWith("│"), `tab=${tabId} width=${width}: falta borde izquierdo`);
+      }
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MODELOS: switching via pi.setModel and fallback /model command
+// ---------------------------------------------------------------------------
+
+test("NERV MODELOS: /rail model and alt+m call pi.setModel when available and show /model fallback otherwise", async () => {
+  const h = createHarness({
+    isViewport: true,
+    columns: 150,
+    rows: 42,
+    env: { ZERO_RAIL_ANIM: "off" },
+    registerOptions: {
+      readModelsTab: async () => ({
+        source: "cpam",
+        ids: ["claude-sonnet-5", "ag7/gemini-3.1-flash-lite", "nan/unknown-model"],
+        emails: {},
+        groups: groupCpamModels(["claude-sonnet-5", "ag7/gemini-3.1-flash-lite", "nan/unknown-model"]),
+        loadedAt: 1_000_000,
+      }),
+    },
+  });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+
+    // Direct /rail model <id> switches via pi.setModel
+    await h.commands.get("rail")!("model claude-sonnet-5", h.ctx);
+    assert.equal(h.setModelCalls.length, 1);
+    assert.deepEqual(h.setModelCalls[0], { id: "claude-sonnet-5", provider: "cliproxy" });
+    assert.match(h.notifications.at(-1)!.message, /Modelo cambiado a cliproxy\/claude-sonnet-5/);
+
+    // alt+m opens ctx.ui.select and switches to picked model
+    h.setSelectChoice((items) => items.find((i) => i.includes("ag7/gemini-3.1-flash-lite")));
+    await h.shortcuts.get("alt+m")!(h.ctx);
+    assert.equal(h.setModelCalls.length, 2);
+    assert.deepEqual(h.setModelCalls[1], { id: "ag7/gemini-3.1-flash-lite", provider: "cliproxy" });
+
+    // Model absent from pi registry shows /model hint instead of failing
+    await h.commands.get("rail")!("model nan/unknown-model", h.ctx);
+    assert.equal(h.setModelCalls.length, 2, "no llama setModel si no está en el registry");
+    assert.match(h.notifications.at(-1)!.message, /\/model cliproxy\/nan\/unknown-model/);
+
+    // When pi.setModel returns false (no auth), warns and shows /model hint
+    h.setModelResult(false);
+    await h.commands.get("rail")!("model claude-opus-5-5", h.ctx);
+    assert.equal(h.notifications.at(-1)!.level, "warning");
+    assert.match(h.notifications.at(-1)!.message, /\/model cliproxy\/claude-opus-5-5/);
+  } finally {
+    await h.handlers.get("session_shutdown")!({ reason: "quit" }, h.ctx);
+    h.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Data parsers unit tests (GIT, HW, FORGE, EDD, MODELOS, ORQ)
+// ---------------------------------------------------------------------------
+
+test("data parsers: GIT status v2, log, commit days, stats, and gh PR checks", () => {
+  const st = parseGitStatusPorcelain2(
+    "# branch.head feat/tabs\n# branch.upstream origin/feat/tabs\n# branch.ab +3 -1\n1 .M N... 100644 100644 100644 a b file.ts\n? untracked.ts\n",
+  );
+  assert.deepEqual(st, { branch: "feat/tabs", upstream: "origin/feat/tabs", ahead: 3, behind: 1, dirtyCount: 2 });
+
+  const commits = parseGitLog("abc1234\x1ffeat: hello\x1f2 hours ago\x1fGon\n");
+  assert.deepEqual(commits, [{ hash: "abc1234", subject: "feat: hello", rel: "2h", author: "Gon" }]);
+
+  const days = parseCommitDays("2026-12-12\n2026-12-12\n2026-12-11\ninvalid\n");
+  assert.deepEqual(days, { "2026-12-12": 2, "2026-12-11": 1 });
+  const stats = computeCommitStats(days, 2, new Date(2026, 11, 12, 12, 0, 0).getTime());
+  assert.deepEqual(stats, { total: 3, streak: 2, today: 2 });
+
+  assert.equal(isGitHubRemote("git@github.com:gonzalonicolasr/zero-pi.git"), true);
+  assert.equal(isGitHubRemote("https://gitlab.com/org/repo.git"), false);
+
+  assert.equal(classifyCheckRollup([{ conclusion: "SUCCESS" }]), "ok");
+  assert.equal(classifyCheckRollup([{ conclusion: "FAILURE" }]), "fail");
+  assert.equal(classifyCheckRollup([{ status: "IN_PROGRESS" }]), "pending");
+  assert.equal(classifyCheckRollup([]), "none");
+
+  const prs = parseGhPrs(
+    JSON.stringify([{ number: 7, title: "Add rail", isDraft: false, reviewDecision: "APPROVED", statusCheckRollup: [{ conclusion: "SUCCESS" }], author: { login: "gon" } }]),
+  );
+  assert.equal(prs.length, 1);
+  assert.equal(prs[0].checkState, "ok");
+});
+
+test("data parsers: HW meminfo, nvidia-smi csv, cpu model clean, and history ring", () => {
+  const ram = parseMeminfo("MemTotal:       49152000 kB\nMemFree:         2000000 kB\nMemAvailable:   24576000 kB\n");
+  assert.ok(ram);
+  assert.equal(ram.pct, 50);
+
+  const gpu = parseNvidiaSmiCsv("NVIDIA GeForce RTX 3090, 63, 52, 3072, 24576\n");
+  assert.deepEqual(gpu, { name: "RTX 3090", util: 63, temp: 52, vramUsedGb: 3, vramTotalGb: 24, vramPct: 13 });
+
+  assert.equal(cleanCpuModel("AMD Ryzen 9 5900X 12-Core Processor"), "Ryzen 9 5900X");
+  assert.deepEqual(pushHistorySample([10, 20, 30], 40, 3), [20, 30, 40]);
+});
+
+test("data parsers: FORGE zero.json, EDD index/ledger/backlog, CPAM models grouping, and ORQ estado", () => {
+  const forge = parseZeroJsonForForge(
+    JSON.stringify({
+      activeProfile: "puro-claude-diario",
+      profiles: { "mix-ahorro": {}, "puro-claude-diario": {} },
+      models: { clarify: "claude-sonnet-5", build: "claude-opus-5-5" },
+      thinking: { build: "high" },
+    }),
+  );
+  assert.equal(forge.activeProfile, "puro-claude-diario");
+  assert.deepEqual(forge.profiles, ["mix-ahorro", "puro-claude-diario"]);
+  assert.equal(forge.models.build, "claude-opus-5-5");
+
+  const idx = parseEddJsonl(
+    '{"type":"story_opened","payload":{"slug":"s1","n":1}}\n{"type":"story_closed","payload":{"slug":"s1"}}\n{"type":"story_opened","payload":{"slug":"s2","n":2}}\n',
+  );
+  assert.deepEqual(eddCounts(idx), { opened: 2, closed: 1 });
+  assert.equal(eddActiveSlug(idx), "s2");
+
+  const story = parseEddStory(
+    "s2",
+    parseEddJsonl(
+      [
+        '{"type":"story_opened","presence":"async","payload":{"n":2,"text":"Historia 2"}}',
+        '{"type":"pact_proposed","payload":{"tests":[{"name":"t1"},{"name":"t2"}]}}',
+        '{"type":"pact_approved","payload":{}}',
+        '{"type":"test_sealed","payload":{"name":"t1"}}',
+        '{"type":"step_opened","payload":{"test":"t2"}}',
+        '{"type":"step_closed","payload":{"test":"t1"}}',
+        '{"type":"decision_queued","payload":{"id":"d1","kind":"unseal","question":"abrir?"}}',
+        '{"type":"demo_run","payload":{"exit":0}}',
+        '{"type":"perito_report","payload":{"findings":[],"seals_ok":true,"suite":{"green":true}}}',
+      ].join("\n"),
+    ),
+  );
+  assert.equal(story.approved, true);
+  assert.deepEqual(story.tests, { total: 2, green: 1, sealed: 0, pending: 1 });
+  assert.equal(story.openStep, "t2");
+  assert.equal(story.decisions.length, 1);
+  assert.equal(story.demo, 0);
+
+  const backlog = parseEddBacklog("1. Uno\n2. Dos\n3. Tres\n", idx);
+  assert.deepEqual(
+    backlog.map((b) => b.status),
+    ["closed", "open", "pending"],
+  );
+
+  const cpamIds = parseCpamModelsPayload({
+    data: [{ id: "wibond/claude-sonnet-5" }, { id: "nan/qwen3-coder" }, { id: "claude-opus-5-5" }, { id: "bad model;rm" }],
+  });
+  assert.deepEqual(cpamIds, ["wibond/claude-sonnet-5", "nan/qwen3-coder", "claude-opus-5-5"]);
+  const groups = groupCpamModels(cpamIds);
+  assert.equal(groups[0].key, "nan", "NaN primero");
+  assert.equal(groups.at(-1)!.key, "wibond", "Wibond al final");
+  assert.equal(groups.at(-1)!.colorKey, "red", "Wibond en rojo");
+  assert.equal(modelDimReason("nan/glm5.3-flash"), "timeout");
+  assert.equal(modelDimReason("ag8/gemini-3.1-flash-image"), "no chat");
+
+  const orq = parseOrqEstado(
+    JSON.stringify({
+      ws: 1,
+      tema: "zero: NERV tabs",
+      workers: [
+        { nombre: "done-w", tipo: "coding", estado: "done", avance: 100, tiempo: "3m" },
+        { nombre: "run-w", tipo: "coding", estado: "working", avance: 45, tiempo: "2m" },
+        { nombre: "ask-w", tipo: "review", estado: "idle", avance: 80, te_necesita: "pregunta" },
+      ],
+      disco: { libre_pct: 33.4 },
+    }),
+  );
+  assert.ok(orq);
+  assert.equal(orq.available, true);
+  assert.deepEqual(
+    orq.workers.map((w) => w.nombre),
+    ["ask-w", "run-w", "done-w"],
+    "ordena primero te_necesita, luego working, luego done",
+  );
+  assert.equal(orq.diskFreePct, 33);
 });
