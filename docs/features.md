@@ -25,7 +25,7 @@ Everything zero-pi adds besides the `/forge` pipeline itself.
 | **Pretty input box** | OMP-style prompt chrome with rounded corners, side borders, ZERO chips, and compact keyboard hints. |
 | **Pretty code fences** | Markdown code blocks render as bordered panels with language badges instead of raw ```` ```txt ```` / ```` ```json ```` fence lines. |
 | **Live activity panel** | Shows `/forge` phase progress and recent tool cards above the prompt while work is running. |
-| **Right rail** | NERV-styled 38-column right sidebar (MAGI header, EVA palettes, EFFORT meter) for pi 1.9.1 fullscreen (`HStack`): model, thinking level, context, cost, `/forge` phases, active subagents with duration, recent tools, and git branch. Auto-hides below 110 cols; toggle with `/rail on\|off`. |
+| **Right rail** | NERV-styled 38-column right sidebar for pi 1.9.1 fullscreen (`HStack`) with continuous neon/MAGI ASCII animation (slower when idle, faster when operating, `/rail anim off` to stop), EVA palettes, EFFORT meter, and 7 live tabs (`Alt+1`..`Alt+7`, `Alt+[`/`Alt+]`, `/rail tab <name>`): **MAGI**, **GIT** (branch, ahead/behind, ASCII commit heatmap, commits, `gh` PRs), **HW** (CPU, RAM, `nvidia-smi` GPU/VRAM, live half-block chart), **FORGE** (phases, profiles, `.sdd/`), **EDD** (`.edd/` story/tests/decisions/backlog), **MODELOS** (CPAM grouped by account, `Alt+M` / `/rail model` via `pi.setModel`), and **ORQ** (`orq estado`). Auto-hides and pauses timer below 110 cols. |
 | **Working-phrase ticker** | Swaps pi's static `Working...` / `Procesando...` for a large pool of context-aware Spanish/ZERO/SDD phrases + spinner. |
 | **Conversation resume** | Writes `.pi/zero-resume.md` on exit — the restore command + a conversation tail. `/zero-resume` writes it now. |
 | **Windows tree-kill** | Aborting a turn kills the whole process tree — no orphaned `claude`. |
@@ -41,7 +41,7 @@ different part of pi's TUI:
 | ------- | ---- | ---------------- | ------- |
 | **ZERO HUD** | `extensions/zero-hud.ts` | Footer/status line at the bottom | Persistent model/tokens/cost/diff/context/branch telemetry. |
 | **Activity panel** | `extensions/zero-activity-panel.ts` | Widget above the prompt while work is running | Live `/forge` phase progress plus recent tool cards. |
-| **Right rail** | `extensions/zero-rail.ts` | Native 34-col right column in fullscreen (`≥110` cols) | Persistent session telemetry (model, thinking, context, cost), `/forge` phases, subagents with duration, recent tools, and git branch. |
+| **Right rail** | `extensions/zero-rail.ts` | Native 38-col right column in fullscreen (`≥110` cols) | Animated NERV sidebar with 7 live tabs (`MAGI`, `GIT`, `HW`, `FORGE`, `EDD`, `MODELOS`, `ORQ`), keyboard shortcuts (`Alt+1`..`7`, `Alt+M`), EVA themes, and bottom-docked EFFORT meter. |
 | **Tool cards** | `extensions/zero-pretty-tool-cards.ts` | Each tool execution/result in chat | ZERO-styled bordered cards with status glyphs, title metadata, and padded content. |
 | **Prompt box** | `extensions/zero-pretty-input-box.ts` | The input/editor box | OMP-like rounded box with ZERO chips and key hints. |
 | **Code fences** | `extensions/zero-pretty-code-fences.ts` | Markdown code blocks in chat | Bordered panels with language badges instead of raw fence lines. |

@@ -5,6 +5,38 @@ All notable changes to `@gonrocca/zero-pi` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); the package
 uses [semantic versioning](https://semver.org/).
 
+## [0.1.96] - 2026-12-12
+
+### Added — `zero-rail` con animación continua y 7 pestañas NERV en vivo
+
+- **Animación continua en espera y operando:** las cintas de neón y la tríada
+  MAGI (MELCHIOR·1, BALTHASAR·2, CASPER·3) ahora se animan también en espera
+  (650 ms, más lento que operando a 250 ms), con un único timer que solo
+  repinta el rail y se frena automáticamente con `/rail anim off`, `/rail off`
+  o cuando la terminal baja de 110 columnas.
+- **Fila de pestañas con atajos de teclado y comandos:** `Alt+1`..`Alt+7`,
+  `Alt+[` / `Alt+]`, `/rail tab <nombre>` (o `/rail <nombre>`) y `/rail refresh`:
+  - **1·MAGI:** telemetría de sesión, BATERÍA INTERNA, ENTRY PLUG · FORGE,
+    TAREAS, ACTIVIDAD (cambios sin verificar y PATTERN BLUE) y resumen GIT.
+  - **2·GIT:** rama, upstream (`↑ahead`/`↓behind`), cambios, mapa de calor de
+    commits en ASCII/Unicode con pulso del día, últimos commits y PRs abiertas
+    vía `gh` (asíncrono con caché de 3 min y timeouts).
+  - **3·HW:** CPU, RAM (`/proc/meminfo`), GPU y VRAM vía `nvidia-smi` (si
+    existe), y gráfico ASCII/half-block animado en vivo.
+  - **4·FORGE:** fases en vivo de `/forge`, perfil activo y lista de perfiles
+    de `~/.pi/zero.json`, y configuración/corridas de `.sdd/`.
+  - **5·EDD:** lee `.edd/` del repo (historia activa, pacto, barra de tests,
+    paso abierto, demo, perito, decisiones pendientes y `BACKLOG.md`).
+  - **6·MODELOS:** catálogo del CPAM (`127.0.0.1:8317/v1/models`) agrupado por
+    cuenta como en NERV (con fallback al registry de pi); `Alt+M` o
+    `/rail model [id]` cambia el modelo en pi vía `pi.setModel()` o muestra el
+    `/model` a usar; `Alt+PgUp`/`Alt+PgDn` scrollea el catálogo.
+  - **7·ORQ:** estado vivo del orquestador (`orq estado`), workers activos con
+    avance %, frentes y disco libre.
+- Módulos auxiliares `extensions/zero-rail-types.ts`,
+  `extensions/zero-rail-data.ts` y `extensions/zero-rail-tabs.ts` con todo lo
+  lento asíncrono, con timeouts y caché para nunca trabar el input de pi.
+
 ## [0.1.95] - 2026-12-12
 
 ### Changed — `zero-rail` con la estética NERV
