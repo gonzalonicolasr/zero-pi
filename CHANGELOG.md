@@ -5,6 +5,22 @@ All notable changes to `@gonrocca/zero-pi` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); the package
 uses [semantic versioning](https://semver.org/).
 
+## [0.1.95] - 2026-12-12
+
+### Changed — `zero-rail` con la estética NERV
+
+La barra lateral derecha pasa a verse como el NERV de Claude Code, en ASCII y
+half-blocks con color de 24 bits:
+
+- Cabecera fija: `NERV ネルフ / MAGI`, estado `◎ EN ESPERA` / `◐ OPERANDO`,
+  cintas de neón y la tríada MELCHIOR·1, BALTHASAR·2 y CASPER·3.
+- Tarjetas: SINCRONIZACIÓN (modelo, contexto y costo; pasa a BATERÍA INTERNA
+  desde el 85 % de contexto), ENTRY PLUG · FORGE durante `/forge`, TAREAS
+  (subagentes), ACTIVIDAD (tools, cambios sin verificar y PATTERN BLUE) y GIT.
+- Pie fijo con el medidor EFFORT, atado al thinking level de pi.
+- `/rail tema <eva01|eva00|eva02|eva08|mark06|auto>` (en `auto` sigue el tema
+  del NERV de Herdr) y `/rail anim on|off`. Ancho por defecto: 38 columnas.
+
 ## [0.1.94] - 2026-12-11
 
 ### Added — barra lateral derecha nativa (`zero-rail`)

@@ -1,13 +1,14 @@
-// zero-pi — native right-hand sidebar rail for pi 1.9.1 fullscreen TUI.
+// zero-pi — native right-hand NERV-styled sidebar rail for pi 1.9.1 fullscreen TUI.
 //
 // Wraps ViewportTUI's layoutRoot in an HStack via `tui.setLayoutRoot()` so the
-// chat shrinks cleanly beside a 34-column live rail with zero terminal.write
-// hacks and zero flicker. Automatically hides below 110 terminal columns or
-// outside fullscreen mode, restores the original layout root on `/rail off` and
-// `session_shutdown`, and uses the active pi theme colors.
+// chat shrinks cleanly beside a live NERV ASCII/half-block rail with zero
+// terminal.write hacks and zero flicker. Automatically hides below 110 terminal
+// columns or outside fullscreen mode, restores the original layout root on
+// `/rail off` and `session_shutdown`, and supports EVA unit palettes
+// (eva01, eva00, eva02, eva08, mark06).
 //
-// Attribution: inspired by gentle-pi's `lib/shell-sidebar*.ts` (MIT) and
-// zero-pi's own `zero-activity-panel.ts` / `zero-hud.ts` state patterns.
+// Attribution: layout plumbing inspired by gentle-pi's `lib/shell-sidebar*.ts` (MIT);
+// visual language ported from Gon's NERV TUI aesthetics.
 
 import { exec } from "node:child_process";
 import {
@@ -30,19 +31,125 @@ import { padToWidth, setWidthFns, truncateToWidth, visibleWidth } from "./zero-t
 
 const execAsync = promisify(exec);
 
-export const DEFAULT_RAIL_WIDTH = 34;
+export const DEFAULT_RAIL_WIDTH = 38;
 export const MIN_TERMINAL_WIDTH = 110;
-export const MAX_TOOLS = 6;
+export const MAX_TOOLS = 5;
 export const MAX_SUBAGENTS = 6;
+export const BATTERY_ALERT_AT = 85;
 export const RAIL_ROOT_MARKER = Symbol.for("gon.pi.zero-rail.root");
 
 const CAPTURE_WIDGET_ID = "zero-rail-capture";
+const ANSI_RESET = "\x1b[0m";
+const SPIN_FRAMES = ["◐", "◓", "◑", "◒"] as const;
+const RGB_NONE = 0x01000000;
 
 export const PHASES = ["clarify", "explore", "plan", "analyze", "build", "veredicto"] as const;
 export type Phase = (typeof PHASES)[number];
 export type PhaseState = "pending" | "active" | "done" | "error";
 export type ToolState = "running" | "ok" | "error";
 export type SubagentState = "running" | "stopping" | "done" | "error";
+
+export const NERV_THEMES = {
+  eva01: {
+    label: "EVA-01",
+    purple: "#8b5cf6",
+    violet: "#7b3fb8",
+    lime: "#a3e635",
+    amber: "#f59e0b",
+    orange: "#ff7a1a",
+    red: "#ef4444",
+    pink: "#ff4d6d",
+    cyan: "#22d3ee",
+    text: "#ece2fb",
+    muted: "#8a73ad",
+    dim: "#5b4a75",
+    ink: "#140c22",
+    deep: "#2e2340",
+    chip: "#241a33",
+    chipDim: "#1c1529",
+    tabBg: "#3a2560",
+  },
+  eva00: {
+    label: "EVA-00",
+    purple: "#3b82f6",
+    violet: "#60a5fa",
+    lime: "#facc15",
+    amber: "#f59e0b",
+    orange: "#fb923c",
+    red: "#ef4444",
+    pink: "#ff4d6d",
+    cyan: "#7dd3fc",
+    text: "#e5e7eb",
+    muted: "#8b9bb4",
+    dim: "#475569",
+    ink: "#0b1220",
+    deep: "#1e2a44",
+    chip: "#16213a",
+    chipDim: "#111a2e",
+    tabBg: "#1d3a70",
+  },
+  eva02: {
+    label: "EVA-02",
+    purple: "#ef4444",
+    violet: "#dc2626",
+    lime: "#fbbf24",
+    amber: "#f59e0b",
+    orange: "#f97316",
+    red: "#ef4444",
+    pink: "#ff4d6d",
+    cyan: "#fdba74",
+    text: "#fde8e1",
+    muted: "#b0857a",
+    dim: "#6b3b33",
+    ink: "#1a0a08",
+    deep: "#3a1a14",
+    chip: "#2c1410",
+    chipDim: "#22100c",
+    tabBg: "#5a1a14",
+  },
+  eva08: {
+    label: "EVA-08",
+    purple: "#ec4899",
+    violet: "#f472b6",
+    lime: "#22c55e",
+    amber: "#f59e0b",
+    orange: "#fb923c",
+    red: "#ef4444",
+    pink: "#ff4d6d",
+    cyan: "#4ade80",
+    text: "#fce7f3",
+    muted: "#b47e9e",
+    dim: "#6b3a5a",
+    ink: "#1a0a14",
+    deep: "#3a1430",
+    chip: "#2c1224",
+    chipDim: "#220e1c",
+    tabBg: "#5c1846",
+  },
+  mark06: {
+    label: "MK.06",
+    purple: "#3b82f6",
+    violet: "#1e3a8a",
+    lime: "#cbd5e1",
+    amber: "#f59e0b",
+    orange: "#94a3b8",
+    red: "#ef4444",
+    pink: "#ff4d6d",
+    cyan: "#93c5fd",
+    text: "#e2e8f0",
+    muted: "#94a3b8",
+    dim: "#475569",
+    ink: "#0a0f1e",
+    deep: "#1e293b",
+    chip: "#172036",
+    chipDim: "#111827",
+    tabBg: "#1e3a8a",
+  },
+} as const;
+
+export type NervThemeId = keyof typeof NERV_THEMES;
+export const NERV_THEME_IDS = Object.keys(NERV_THEMES) as NervThemeId[];
+export type RailThemeChoice = NervThemeId | "auto";
 
 const PHASE_FROM_AGENT: Record<string, Phase> = {
   "zero-clarify": "clarify",
@@ -58,6 +165,7 @@ export interface ToolItem {
   name: string;
   label: string;
   state: ToolState;
+  startedAt?: number;
 }
 
 export interface SubagentItem {
@@ -67,6 +175,11 @@ export interface SubagentItem {
   startedAt: number;
   endedAt?: number;
   source?: "tool" | "bus";
+}
+
+export interface PatternBlueState {
+  tool: string;
+  count: number;
 }
 
 export interface SessionUsage {
@@ -88,6 +201,15 @@ export interface RailState {
   tokensOut: number;
   costUsd: number;
   branch?: string;
+  dirtyCount?: number;
+  working: boolean;
+  turnStartedAt?: number;
+  frame: number;
+  nervTheme: NervThemeId;
+  unverified: string[];
+  patternBlue?: PatternBlueState;
+  lastErrorTool?: string;
+  consecutiveErrors: number;
   sddActive: boolean;
   phases: Record<Phase, PhaseState>;
   subagents: SubagentItem[];
@@ -97,6 +219,8 @@ export interface RailState {
 export interface RailConfig {
   enabled: boolean;
   autoOffInHerdr: boolean;
+  theme?: RailThemeChoice;
+  anim?: boolean;
 }
 
 export interface RailTheme {
@@ -184,12 +308,19 @@ interface PiAPI {
   events?: PiEventBus;
 }
 
+export interface GitStatusInfo {
+  branch?: string;
+  dirtyCount?: number;
+}
+
 export interface RegisterOptions {
   tuiRuntime?: PiTuiRuntime;
   configPath?: string;
+  nervStateThemePath?: string;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   readGitBranch?: (cwd: string | undefined) => Promise<string | undefined>;
+  readGitStatus?: (cwd: string | undefined) => Promise<GitStatusInfo | undefined>;
   subagentTickMs?: number;
 }
 
@@ -198,11 +329,20 @@ const DEFAULT_CONFIG: RailConfig = {
   autoOffInHerdr: false,
 };
 
+export function isNervThemeId(value: string | undefined): value is NervThemeId {
+  return typeof value === "string" && (NERV_THEME_IDS as readonly string[]).includes(value);
+}
+
 export function createRailState(): RailState {
   return {
     tokensIn: 0,
     tokensOut: 0,
     costUsd: 0,
+    working: false,
+    frame: 0,
+    nervTheme: "eva01",
+    unverified: [],
+    consecutiveErrors: 0,
     sddActive: false,
     phases: Object.fromEntries(PHASES.map((phase) => [phase, "pending"])) as Record<Phase, PhaseState>,
     subagents: [],
@@ -216,13 +356,54 @@ export function railConfigPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(agentDir, "zero-rail.json");
 }
 
+export function nervSharedThemePath(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.NERV_THEME_STATE_PATH) return env.NERV_THEME_STATE_PATH;
+  const stateHome = env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+  return join(stateHome, "nerv", "theme.json");
+}
+
+export function readSharedNervTheme(path: string = nervSharedThemePath()): NervThemeId | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    const candidate =
+      (typeof raw?.id === "string" && raw.id) ||
+      (typeof raw?.theme === "string" && raw.theme) ||
+      (typeof raw?.unit === "string" && raw.unit) ||
+      undefined;
+    if (isNervThemeId(candidate)) return candidate;
+  } catch {
+    // Optional shared file from Claude NERV.
+  }
+  return undefined;
+}
+
+export function resolveNervTheme(
+  config: RailConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  sharedThemePath: string = nervSharedThemePath(env),
+): NervThemeId {
+  const envTheme = (env.ZERO_RAIL_THEME ?? "").trim().toLowerCase();
+  if (isNervThemeId(envTheme)) return envTheme;
+  if (config.theme && config.theme !== "auto" && isNervThemeId(config.theme)) {
+    return config.theme;
+  }
+  return readSharedNervTheme(sharedThemePath) ?? "eva01";
+}
+
 export function readRailConfig(path: string = railConfigPath()): RailConfig {
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-    return {
+    const out: RailConfig = {
       enabled: typeof raw?.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled,
       autoOffInHerdr: typeof raw?.autoOffInHerdr === "boolean" ? raw.autoOffInHerdr : DEFAULT_CONFIG.autoOffInHerdr,
     };
+    if (raw?.theme === "auto" || isNervThemeId(typeof raw?.theme === "string" ? raw.theme : undefined)) {
+      out.theme = raw.theme as RailThemeChoice;
+    }
+    if (typeof raw?.anim === "boolean") {
+      out.anim = raw.anim;
+    }
+    return out;
   } catch {
     return { ...DEFAULT_CONFIG };
   }
@@ -250,10 +431,17 @@ export function writeRailConfig(config: RailConfig, path: string = railConfigPat
   } catch {
     // New file: default permissions.
   }
+  const payload: Record<string, unknown> = {
+    enabled: config.enabled,
+    autoOffInHerdr: config.autoOffInHerdr,
+  };
+  if (config.theme !== undefined) payload.theme = config.theme;
+  if (config.anim !== undefined) payload.anim = config.anim;
+
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   try {
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(tmp, `${JSON.stringify({ enabled: config.enabled, autoOffInHerdr: config.autoOffInHerdr }, null, 2)}\n`, "utf8");
+    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
     if (mode !== null) chmodSync(tmp, mode);
     renameSync(tmp, target);
     return true;
@@ -281,6 +469,12 @@ export function resolveInitialEnabled(config: RailConfig, env: NodeJS.ProcessEnv
   const herdrAutoOff = config.autoOffInHerdr || parseBoolFlag(env.ZERO_RAIL_HERDR_AUTO_OFF) === true;
   if (herdrAutoOff && Boolean(env.HERDR_PANE_ID)) return false;
   return true;
+}
+
+function resolveAnimEnabled(config: RailConfig, env: NodeJS.ProcessEnv = process.env): boolean {
+  const envOverride = parseBoolFlag(env.ZERO_RAIL_ANIM);
+  if (envOverride !== undefined) return envOverride;
+  return config.anim ?? true;
 }
 
 export function isForgeInput(text: string): boolean {
@@ -480,7 +674,6 @@ export function upsertSubagent(state: RailState, item: SubagentItem): void {
   } else {
     state.subagents.unshift(item);
   }
-  // Keep running/stopping subagents first, then most recently finished.
   state.subagents.sort((a, b) => {
     const aActive = a.status === "running" || a.status === "stopping" ? 0 : 1;
     const bActive = b.status === "running" || b.status === "stopping" ? 0 : 1;
@@ -562,10 +755,6 @@ export function upsertTool(state: RailState, item: ToolItem): void {
   state.tools = state.tools.slice(0, MAX_TOOLS);
 }
 
-/**
- * Replace a fresh `tool_execution_start` placeholder when `pi-subagents` emits
- * the real bus lifecycle event with its own run/child id, avoiding duplicates.
- */
 function absorbToolPlaceholder(state: RailState, agent: string, now: number): number | undefined {
   const idx = state.subagents.findIndex(
     (s) =>
@@ -668,47 +857,318 @@ export function applySubagentBusEvent(
   return false;
 }
 
-function safeFg(theme: RailTheme | undefined, role: string, text: string): string {
-  if (!theme || typeof theme.fg !== "function") return text;
-  try {
-    return theme.fg(role, text);
-  } catch {
-    return text;
+// ---------------------------------------------------------------------------
+// Truecolor ANSI + half-block raster primitives (NERV EVA aesthetic)
+// ---------------------------------------------------------------------------
+
+function hexToRgbInt(hex: string): number {
+  return parseInt(hex.slice(1), 16);
+}
+
+function rgbFgCode(rgb: number): string {
+  return `\x1b[38;2;${(rgb >> 16) & 255};${(rgb >> 8) & 255};${rgb & 255}m`;
+}
+
+function rgbBgCode(rgb: number): string {
+  return `\x1b[48;2;${(rgb >> 16) & 255};${(rgb >> 8) & 255};${rgb & 255}m`;
+}
+
+function mixRgb(a: number, b: number, k: number): number {
+  const t = Number.isFinite(k) ? Math.max(0, Math.min(1, k)) : 0;
+  const ch = (shift: number): number =>
+    Math.round(((a >> shift) & 255) * (1 - t) + ((b >> shift) & 255) * t);
+  return (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+function paint(text: string, fgHex?: string, bgHex?: string, bold = false): string {
+  if (!text) return "";
+  let prefix = "";
+  if (bold) prefix += "\x1b[1m";
+  if (fgHex) prefix += rgbFgCode(hexToRgbInt(fgHex));
+  if (bgHex) prefix += rgbBgCode(hexToRgbInt(bgHex));
+  return prefix ? `${prefix}${text}${ANSI_RESET}` : text;
+}
+
+function safeThemeFg(theme: RailTheme | undefined, role: string, text: string, fallbackHex: string): string {
+  if (theme && typeof theme.fg === "function") {
+    try {
+      return theme.fg(role, text);
+    } catch {
+      // Fallback to EVA hex color.
+    }
+  }
+  return paint(text, fallbackHex);
+}
+
+/**
+ * Render a 2D pixel grid (cols × rows*2) into `rows` terminal lines using
+ * Unicode upper/lower half-block glyphs (`▀`, `▄`, `█`) with 24-bit ANSI colors.
+ */
+function renderHalfBlockRows(
+  cols: number,
+  rows: number,
+  sample: (x: number, py: number) => number,
+): string[] {
+  if (cols <= 0 || rows <= 0) return [];
+  const out: string[] = [];
+  for (let row = 0; row < rows; row++) {
+    let buf = "";
+    let lastFg = -1;
+    let lastBg = -1;
+    let active = false;
+    for (let x = 0; x < cols; x++) {
+      const top = sample(x, row * 2);
+      const bot = sample(x, row * 2 + 1);
+      if (top === RGB_NONE && bot === RGB_NONE) {
+        if (active) {
+          buf += ANSI_RESET;
+          lastFg = -1;
+          lastBg = -1;
+          active = false;
+        }
+        buf += " ";
+        continue;
+      }
+      if (top !== RGB_NONE && bot === RGB_NONE) {
+        if (lastBg !== -1) {
+          buf += ANSI_RESET;
+          lastFg = -1;
+          lastBg = -1;
+        }
+        if (lastFg !== top) {
+          buf += rgbFgCode(top);
+          lastFg = top;
+        }
+        buf += "▀";
+        active = true;
+        continue;
+      }
+      if (top === RGB_NONE && bot !== RGB_NONE) {
+        if (lastBg !== -1) {
+          buf += ANSI_RESET;
+          lastFg = -1;
+          lastBg = -1;
+        }
+        if (lastFg !== bot) {
+          buf += rgbFgCode(bot);
+          lastFg = bot;
+        }
+        buf += "▄";
+        active = true;
+        continue;
+      }
+      if (top === bot) {
+        if (lastBg !== -1) {
+          buf += ANSI_RESET;
+          lastFg = -1;
+          lastBg = -1;
+        }
+        if (lastFg !== top) {
+          buf += rgbFgCode(top);
+          lastFg = top;
+        }
+        buf += "█";
+        active = true;
+        continue;
+      }
+      if (lastFg !== top) {
+        buf += rgbFgCode(top);
+        lastFg = top;
+      }
+      if (lastBg !== bot) {
+        buf += rgbBgCode(bot);
+        lastBg = bot;
+      }
+      buf += "▀";
+      active = true;
+    }
+    if (active) buf += ANSI_RESET;
+    out.push(buf);
+  }
+  return out;
+}
+
+type NervPalette = (typeof NERV_THEMES)[NervThemeId];
+
+interface NervRgb {
+  purple: number;
+  violet: number;
+  lime: number;
+  amber: number;
+  orange: number;
+  red: number;
+  pink: number;
+  cyan: number;
+  ink: number;
+  deep: number;
+}
+
+function paletteRgb(p: NervPalette): NervRgb {
+  return {
+    purple: hexToRgbInt(p.purple),
+    violet: hexToRgbInt(p.violet),
+    lime: hexToRgbInt(p.lime),
+    amber: hexToRgbInt(p.amber),
+    orange: hexToRgbInt(p.orange),
+    red: hexToRgbInt(p.red),
+    pink: hexToRgbInt(p.pink),
+    cyan: hexToRgbInt(p.cyan),
+    ink: hexToRgbInt(p.ink),
+    deep: hexToRgbInt(p.deep),
+  };
+}
+
+function renderWaveBanner(
+  cols: number,
+  rows: number,
+  rgb: NervRgb,
+  frame: number,
+  working: boolean,
+  alert: boolean,
+  patternBlue: boolean,
+): string[] {
+  const h = rows * 2;
+  const t = frame * (working ? 0.22 : 0.08);
+  const [hi, lo] = alert
+    ? [rgb.pink, rgb.red]
+    : patternBlue
+      ? [rgb.amber, rgb.orange]
+      : [rgb.lime, rgb.purple];
+  const amp = (h - 1) / 2;
+  const glintA = ((frame * (working ? 0.9 : 0.35)) % (cols + 16)) - 8;
+  const glintB = cols - (((frame * (working ? 0.7 : 0.25)) % (cols + 16)) - 8);
+  return renderHalfBlockRows(cols, rows, (x, y) => {
+    const w1 = amp + Math.sin(x * 0.2 + t) * amp * 0.85;
+    const w2 = amp + Math.sin(x * 0.13 - t * 0.7 + 1.3) * amp * 0.65;
+    const i1 = Math.exp(-((y - w1) ** 2) / 0.48);
+    const i2 = Math.exp(-((y - w2) ** 2) / 0.48);
+    const g1 = Math.exp(-(((x - glintA) / 2.5) ** 2));
+    const g2 = Math.exp(-(((x - glintB) / 2.5) ** 2));
+    const top = Math.max(i1, i2);
+    if (top < 0.12) return RGB_NONE;
+    const front = i1 >= i2;
+    const hue = front ? hi : lo;
+    const glint = front ? g1 : g2;
+    const base = mixRgb(rgb.ink, hue, Math.min(1, 0.35 + top * (working ? 0.75 : 0.65)));
+    return mixRgb(base, 0xffffff, glint * top * 0.75);
+  });
+}
+
+const EFFORT_LEVELS = [
+  { id: "low", short: "LOW", label: "LOW" },
+  { id: "medium", short: "MED", label: "MEDIUM" },
+  { id: "high", short: "HIGH", label: "HIGH" },
+  { id: "xhigh", short: "XHIGH", label: "XHIGH" },
+  { id: "max", short: "MAX", label: "MAX" },
+] as const;
+
+export function effortLevelIndex(thinkingLevel: string | undefined): number {
+  const key = (thinkingLevel ?? "").trim().toLowerCase();
+  if (!key || key === "off") return 0;
+  if (key === "minimal" || key === "min" || key === "low") return 1;
+  if (key === "medium" || key === "med") return 2;
+  if (key === "high") return 3;
+  if (key === "xhigh") return 4;
+  if (key === "max") return 5;
+  return 0;
+}
+
+function effortHueRgb(levelIdx: number, rgb: NervRgb): number {
+  switch (levelIdx) {
+    case 1: return rgb.cyan;
+    case 2: return rgb.lime;
+    case 3: return rgb.amber;
+    case 4: return rgb.orange;
+    case 5: return rgb.red;
+    default: return rgb.purple;
   }
 }
 
-function safeBold(theme: RailTheme | undefined, text: string): string {
-  if (!theme || typeof theme.bold !== "function") return text;
-  try {
-    return theme.bold(text);
-  } catch {
-    return text;
+function effortHueHex(levelIdx: number, p: NervPalette): string {
+  switch (levelIdx) {
+    case 1: return p.cyan;
+    case 2: return p.lime;
+    case 3: return p.amber;
+    case 4: return p.orange;
+    case 5: return p.red;
+    default: return p.purple;
   }
 }
 
-function ctxBar(percent: number | undefined, slots: number, theme: RailTheme | undefined): string {
-  if (percent == null || !Number.isFinite(percent) || slots <= 0) return "";
+function effortGeom(cols: number): { segW: number; step: number } {
+  const segW = Math.max(3, Math.floor((cols - 4 - 4) / 5));
+  return { segW, step: segW + 1 };
+}
+
+function renderEffortMeter(
+  cols: number,
+  lvl: number,
+  rgb: NervRgb,
+  frame: number,
+  working: boolean,
+): string[] {
+  const { segW, step } = effortGeom(cols);
+  const hues = [rgb.cyan, rgb.lime, rgb.amber, rgb.orange, rgb.red];
+  return renderHalfBlockRows(cols, 2, (x, py) => {
+    const sx = x - (3 - py);
+    if (sx < 0) return RGB_NONE;
+    const seg = Math.floor(sx / step);
+    const inner = sx % step;
+    if (seg > 4 || inner >= segW) return RGB_NONE;
+    const hue = hues[seg];
+    const lit = seg < lvl;
+    const edge = py === 0 || py === 3 || inner === 0 || inner === segW - 1;
+    if (!lit) return edge ? mixRgb(hue, rgb.ink, 0.72) : RGB_NONE;
+    if (lvl === 5 && seg === 4) {
+      return (sx + py + Math.floor(frame / 2)) % 4 < 2 ? rgb.red : 0x3a0a10;
+    }
+    let col = mixRgb(mixRgb(hue, rgb.ink, 0.25), hue, inner / Math.max(1, segW - 1));
+    if (py === 0) col = mixRgb(col, 0xffffff, 0.35);
+    if (py === 3) col = mixRgb(col, rgb.ink, 0.35);
+    if (seg === lvl - 1) {
+      const pulse = 0.5 + 0.5 * Math.sin(frame * (working ? 0.5 : 0.22));
+      const sweep = ((frame * (working ? 0.8 : 0.35)) % (segW + 6)) - 3;
+      col = mixRgb(col, 0xffffff, 0.15 * pulse + 0.55 * Math.exp(-(((inner - sweep) / 1.6) ** 2)));
+    }
+    return col;
+  });
+}
+
+function centerInCell(text: string, width: number, fgHex: string, bgHex: string, bold = false): string {
+  const clipped = truncateToWidth(text, width, "");
+  const w = visibleWidth(clipped);
+  const left = Math.max(0, Math.floor((width - w) / 2));
+  const right = Math.max(0, width - w - left);
+  return paint(`${" ".repeat(left)}${clipped}${" ".repeat(right)}`, fgHex, bgHex, bold);
+}
+
+function syncGauge(percent: number | undefined, slots: number, p: NervPalette): string {
+  if (slots <= 0) return "";
+  if (percent == null || !Number.isFinite(percent)) {
+    return paint("┈".repeat(slots), p.dim);
+  }
   const clamped = Math.max(0, Math.min(100, percent));
   const filled = Math.round((clamped / 100) * slots);
-  const role = clamped < 50 ? "success" : clamped < 80 ? "warning" : "error";
-  return `${safeFg(theme, role, "▓".repeat(filled))}${safeFg(theme, "dim", "░".repeat(Math.max(0, slots - filled)))}`;
+  const fillHex = clamped < 50 ? p.lime : clamped < 80 ? p.amber : p.red;
+  const empty = Math.max(0, slots - filled);
+  return `${paint("━".repeat(filled), fillHex)}${paint("┈".repeat(empty), p.dim)}`;
 }
 
-function phaseGlyph(status: PhaseState, theme: RailTheme | undefined): string {
+function phaseGlyphNerv(status: PhaseState, p: NervPalette): string {
   switch (status) {
-    case "active": return safeFg(theme, "accent", "▸");
-    case "done": return safeFg(theme, "success", "✓");
-    case "error": return safeFg(theme, "error", "✗");
-    default: return safeFg(theme, "dim", "·");
+    case "active": return paint("▸", p.orange, undefined, true);
+    case "done": return paint("✓", p.lime);
+    case "error": return paint("✗", p.red);
+    default: return paint("·", p.dim);
   }
 }
 
-function subagentGlyph(status: SubagentState, theme: RailTheme | undefined): string {
+function subagentGlyphNerv(status: SubagentState, p: NervPalette, frame: number): string {
   switch (status) {
-    case "running": return safeFg(theme, "accent", "●");
-    case "stopping": return safeFg(theme, "warning", "◐");
-    case "done": return safeFg(theme, "success", "✓");
-    case "error": return safeFg(theme, "error", "✗");
+    case "running": return paint(SPIN_FRAMES[frame % SPIN_FRAMES.length], p.lime);
+    case "stopping": return paint("◐", p.amber);
+    case "done": return paint("✔", p.lime);
+    case "error": return paint("✖", p.red);
   }
 }
 
@@ -721,12 +1181,30 @@ function subagentStatusTag(status: SubagentState): string {
   }
 }
 
-function toolGlyph(status: ToolState, theme: RailTheme | undefined): string {
+function toolGlyphNerv(status: ToolState, p: NervPalette): string {
   switch (status) {
-    case "running": return safeFg(theme, "accent", "▸");
-    case "ok": return safeFg(theme, "success", "✓");
-    case "error": return safeFg(theme, "error", "✗");
+    case "running": return paint("▶", p.lime, undefined, true);
+    case "ok": return paint("✔", p.lime);
+    case "error": return paint("✖", p.red);
   }
+}
+
+function renderCard(title: string, borderHex: string, bodyRows: string[], innerWidth: number): string[] {
+  if (innerWidth < 8) {
+    return [padToWidth(paint(title, borderHex, undefined, true), innerWidth), ...bodyRows.map((r) => padToWidth(r, innerWidth))];
+  }
+  const contentW = innerWidth - 4; // "│ " + content + " │"
+  const horiz = "─".repeat(innerWidth - 2);
+  const top = paint(`╭${horiz}╮`, borderHex);
+  const bot = paint(`╰${horiz}╯`, borderHex);
+  const side = paint("│", borderHex);
+  const wrapRow = (content: string): string => `${side} ${padToWidth(content, contentW)} ${side}`;
+  return [
+    top,
+    wrapRow(paint(title, borderHex, undefined, true)),
+    ...bodyRows.map(wrapRow),
+    bot,
+  ];
 }
 
 export interface RenderRailOptions {
@@ -736,10 +1214,10 @@ export interface RenderRailOptions {
 }
 
 /**
- * Render the right-hand rail at exactly `width` columns per line.
+ * Render the right-hand NERV ASCII rail at exactly `width` columns per line.
  *
- * Each line starts with a 1-cell themed left divider `│ ` so the column reads
- * as a native sidebar beside pi's chat viewport. Never exceeds `width` cells or
+ * Each line starts with a 1-cell left divider `│ ` so the column reads as a
+ * native sidebar beside pi's chat viewport. Never exceeds `width` cells or
  * `rows` height when `rows` is provided.
  */
 export function renderRail(state: RailState, width: number, options: RenderRailOptions = {}): string[] {
@@ -747,155 +1225,360 @@ export function renderRail(state: RailState, width: number, options: RenderRailO
   const theme = options.theme;
   const now = options.now ?? Date.now();
   const safeWidth = Math.floor(width);
+  const p = NERV_THEMES[state.nervTheme] ?? NERV_THEMES.eva01;
+  const rgb = paletteRgb(p);
+
+  const sep = safeThemeFg(theme, "borderMuted", "│", p.dim);
 
   if (safeWidth < 12) {
-    const border = safeFg(theme, "borderMuted", "│");
-    const line = padToWidth(`${border}${safeFg(theme, "accent", "Z")}`, safeWidth);
+    const line = padToWidth(`${sep}${paint("N", p.purple, undefined, true)}`, safeWidth);
     return [line];
   }
 
-  const sep = safeFg(theme, "borderMuted", "│");
   const innerWidth = safeWidth - 2; // "│ " prefix
   const line = (content: string): string => `${sep} ${padToWidth(content, innerWidth)}`;
   const blank = (): string => `${sep} ${" ".repeat(innerWidth)}`;
-  const section = (title: string): string => {
-    const label = safeFg(theme, "accent", title);
-    const fillLen = Math.max(0, innerWidth - visibleWidth(title) - 1);
-    const rule = fillLen > 0 ? ` ${safeFg(theme, "borderMuted", "─".repeat(fillLen))}` : "";
-    return line(`${label}${rule}`);
-  };
-  const kv = (label: string, value: string): string => {
-    const lbl = safeFg(theme, "muted", `${label} `);
-    return line(`${lbl}${value}`);
-  };
+  const targetRows =
+    typeof options.rows === "number" && Number.isFinite(options.rows) && options.rows > 0
+      ? Math.floor(options.rows)
+      : undefined;
 
-  const out: string[] = [];
+  const isBusy = state.working || hasRunningSubagent(state);
+  const alert = (state.ctxPercent ?? 0) >= BATTERY_ALERT_AT;
+  const blink = state.frame % 2 === 0;
+  const hasPatternBlue = Boolean(state.patternBlue);
 
-  // Title header
-  out.push(line(`${safeBold(theme, safeFg(theme, "accent", "ZERO"))} ${safeFg(theme, "muted", "rail")}`));
-  out.push(line(safeFg(theme, "borderMuted", "─".repeat(innerWidth))));
+  // ---- 1. Header: NERV badge + status pill + neon ribbons + MAGI triad ----
+  const header: string[] = [];
 
-  // Session block: model, thinking, context, cost
-  out.push(section("SESIÓN"));
-  const modelText = state.model
-    ? safeFg(theme, "text", state.model)
-    : safeFg(theme, "dim", "sin modelo");
-  out.push(kv("mod  ", modelText));
+  const nervBadge = paint(" NERV ", p.ink, alert && blink ? p.lime : p.purple, true);
+  const jpPart = innerWidth >= 32
+    ? `${paint(" ネルフ", p.orange, undefined, true)}${paint(" / MAGI", p.dim)}`
+    : innerWidth >= 24
+      ? paint(" ネルフ", p.orange, undefined, true)
+      : "";
+  const leftHead = `${nervBadge}${jpPart}`;
+  const statusText = isBusy
+    ? innerWidth >= 32
+      ? ` ${SPIN_FRAMES[state.frame % SPIN_FRAMES.length]} OPERANDO `
+      : ` ${SPIN_FRAMES[state.frame % SPIN_FRAMES.length]} ON `
+    : innerWidth >= 34
+      ? " ◎ EN ESPERA "
+      : " ◎ ESPERA ";
+  const rightHead = isBusy
+    ? paint(statusText, p.ink, p.lime, true)
+    : paint(statusText, p.muted, p.chip);
 
-  const thinkRole = state.thinkingLevel && state.thinkingLevel !== "off" ? "accent" : "dim";
-  out.push(kv("think", safeFg(theme, thinkRole, state.thinkingLevel || "off")));
-
-  if (state.ctxPercent != null && Number.isFinite(state.ctxPercent)) {
-    const pct = Math.round(state.ctxPercent);
-    const pctRole = pct < 50 ? "success" : pct < 80 ? "warning" : "error";
-    const pctStr = safeFg(theme, pctRole, `${pct}%`);
-    const tokStr = state.ctxTokens != null ? ` ${safeFg(theme, "dim", formatTokens(state.ctxTokens))}` : "";
-    const barSlots = innerWidth >= 28 ? 8 : innerWidth >= 22 ? 5 : 0;
-    const bar = barSlots > 0 ? ` ${ctxBar(pct, barSlots, theme)}` : "";
-    out.push(kv("ctx  ", `${pctStr}${bar}${tokStr}`));
+  const headGap = innerWidth - visibleWidth(leftHead) - visibleWidth(rightHead);
+  if (headGap >= 1) {
+    header.push(line(`${leftHead}${" ".repeat(headGap)}${rightHead}`));
   } else {
-    out.push(kv("ctx  ", safeFg(theme, "dim", "—")));
+    header.push(line(leftHead));
   }
 
-  const costRole = state.costUsd > 0 ? "text" : "dim";
-  const tokenPair = state.tokensIn > 0 || state.tokensOut > 0
-    ? ` ${safeFg(theme, "dim", `↑${formatTokens(state.tokensIn)} ↓${formatTokens(state.tokensOut)}`)}`
-    : "";
-  out.push(kv("cost ", `${safeFg(theme, costRole, formatUsd(state.costUsd))}${tokenPair}`));
-
-  // Git block
-  out.push(blank());
-  out.push(section("GIT"));
-  const branchText = state.branch
-    ? `${safeFg(theme, "success", "⎇")} ${safeFg(theme, "text", state.branch)}`
-    : safeFg(theme, "dim", "sin rama");
-  out.push(line(branchText));
-
-  // Forge phases block (only when a /forge run is active)
-  if (state.sddActive) {
-    out.push(blank());
-    out.push(section("FORGE"));
-    if (innerWidth >= 26) {
-      const colW = Math.floor((innerWidth - 1) / 2);
-      for (let i = 0; i < PHASES.length; i += 2) {
-        const leftPhase = PHASES[i];
-        const rightPhase = PHASES[i + 1];
-        const formatPhase = (p: Phase): string => {
-          const st = state.phases[p];
-          const textRole = st === "active" ? "accent" : st === "done" ? "text" : st === "error" ? "error" : "dim";
-          return `${phaseGlyph(st, theme)} ${safeFg(theme, textRole, p)}`;
-        };
-        const leftCell = padToWidth(formatPhase(leftPhase), colW);
-        const rightCell = rightPhase ? formatPhase(rightPhase) : "";
-        out.push(line(`${leftCell} ${rightCell}`));
-      }
-    } else {
-      for (const p of PHASES) {
-        const st = state.phases[p];
-        const textRole = st === "active" ? "accent" : st === "done" ? "text" : st === "error" ? "error" : "dim";
-        out.push(line(`${phaseGlyph(st, theme)} ${safeFg(theme, textRole, p)}`));
-      }
+  const showWave = !targetRows || targetRows >= 22;
+  if (showWave) {
+    const waveRows = !targetRows || targetRows >= 28 ? 3 : 2;
+    for (const wline of renderWaveBanner(innerWidth, waveRows, rgb, state.frame, isBusy, alert, hasPatternBlue)) {
+      header.push(line(wline));
     }
   }
 
-  // Subagents block
-  out.push(blank());
-  const runningCount = state.subagents.filter((s) => s.status === "running" || s.status === "stopping").length;
-  out.push(section(runningCount > 0 ? `SUBAGENTES (${runningCount})` : "SUBAGENTES"));
-  if (state.subagents.length === 0) {
-    out.push(line(safeFg(theme, "dim", "· ninguno")));
+  const showMagi = innerWidth >= 21 && (!targetRows || targetRows >= 18);
+  if (showMagi) {
+    const baseCw = Math.floor((innerWidth - 2) / 3);
+    const extra = innerWidth - (baseCw * 3 + 2);
+    const widths = [baseCw, baseCw + extra, baseCw];
+    const names = baseCw >= 11
+      ? ["MELCHIOR·1", "BALTHASAR·2", "CASPER·3"]
+      : baseCw >= 8
+        ? ["MELCH·1", "BALTH·2", "CASP·3"]
+        : ["MEL·1", "BAL·2", "CAS·3"];
+    const votes = [0, 1, 2].map((i) => {
+      if (alert || (hasPatternBlue && i === 2)) {
+        return { word: "◆ 否決", fg: blink ? p.lime : p.red, bg: p.chipDim, active: true };
+      }
+      if (isBusy && Math.floor(state.frame / 2) % 3 === i) {
+        return { word: "◆ 審議", fg: p.lime, bg: p.tabBg, active: true };
+      }
+      if (isBusy) {
+        return { word: "待機", fg: p.dim, bg: p.chipDim, active: false };
+      }
+      return { word: "承認", fg: p.muted, bg: p.chipDim, active: false };
+    });
+    const rowTop = names
+      .map((name, i) => centerInCell(name, widths[i], votes[i].active ? votes[i].fg : p.text, votes[i].bg, votes[i].active))
+      .join(" ");
+    const rowBot = votes
+      .map((v, i) => centerInCell(v.word, widths[i], v.fg, v.bg, v.active))
+      .join(" ");
+    header.push(line(rowTop));
+    header.push(line(rowBot));
+  }
+
+  // ---- 2. Body cards ----
+  const body: string[] = [];
+  const cardInnerW = Math.max(8, innerWidth - 4);
+
+  // Card A: SINCRONIZACIÓN / BATERÍA INTERNA
+  const syncRows: string[] = [];
+  const pilotVal = state.model
+    ? paint(truncateToWidth(state.model, Math.max(4, cardInnerW - 6)), p.text, undefined, true)
+    : paint("sin modelo", p.dim);
+  syncRows.push(`${paint("PILOT ", p.muted)}${pilotVal}`);
+
+  if (state.ctxPercent != null && Number.isFinite(state.ctxPercent)) {
+    const pct = Math.round(state.ctxPercent);
+    const pctHex = pct < 50 ? p.lime : pct < 80 ? p.amber : p.red;
+    const tokLabel = state.ctxTokens != null && cardInnerW >= 26 ? ` ${formatTokens(state.ctxTokens)}` : "";
+    const rightTxt = `${pct}%${tokLabel}`;
+    const gaugeW = Math.max(4, cardInnerW - 6 - rightTxt.length - 1);
+    syncRows.push(
+      `${paint("SYNC  ", p.muted)}${syncGauge(pct, gaugeW, p)} ${paint(`${pct}%`, pctHex, undefined, true)}${tokLabel ? paint(tokLabel, p.dim) : ""}`,
+    );
   } else {
+    const gaugeW = Math.max(4, cardInnerW - 6 - 3);
+    syncRows.push(`${paint("SYNC  ", p.muted)}${syncGauge(undefined, gaugeW, p)}${paint("  –", p.dim)}`);
+  }
+
+  const costText = `US${formatUsd(state.costUsd)}`;
+  const tokenPair =
+    state.tokensIn > 0 || state.tokensOut > 0
+      ? ` ${paint(`↑${formatTokens(state.tokensIn)} ↓${formatTokens(state.tokensOut)}`, p.dim)}`
+      : "";
+  syncRows.push(
+    `${paint("COSTO ", p.muted)}${paint(costText, state.costUsd > 0 ? p.text : p.dim)}${tokenPair}`,
+  );
+
+  if (alert) {
+    syncRows.push(paint(`${blink ? "▲" : "△"} ACTIVE TIME REMAINING`, p.red, undefined, true));
+  }
+
+  const syncTitle = alert ? "⚠ BATERÍA INTERNA" : "⬢ SINCRONIZACIÓN";
+  const syncBorder = alert ? (blink ? p.lime : p.red) : p.purple;
+  body.push(blank());
+  for (const r of renderCard(syncTitle, syncBorder, syncRows, innerWidth)) {
+    body.push(line(r));
+  }
+
+  // Card B: ENTRY PLUG (FORGE — only when /forge / SDD is active)
+  if (state.sddActive) {
+    const plugRows: string[] = [];
+    const hasActivePhase = PHASES.some((ph) => state.phases[ph] === "active");
+    if (cardInnerW >= 26) {
+      const colW = Math.floor((cardInnerW - 1) / 2);
+      for (let i = 0; i < PHASES.length; i += 2) {
+        const leftPhase = PHASES[i];
+        const rightPhase = PHASES[i + 1];
+        const fmtPhase = (ph: Phase): string => {
+          const st = state.phases[ph];
+          const textHex = st === "active" ? p.orange : st === "done" ? p.text : st === "error" ? p.red : p.dim;
+          return `${phaseGlyphNerv(st, p)} ${paint(ph.toUpperCase(), textHex, undefined, st === "active")}`;
+        };
+        const leftCell = padToWidth(fmtPhase(leftPhase), colW);
+        const rightCell = rightPhase ? fmtPhase(rightPhase) : "";
+        plugRows.push(`${leftCell} ${rightCell}`);
+      }
+    } else {
+      for (const ph of PHASES) {
+        const st = state.phases[ph];
+        const textHex = st === "active" ? p.orange : st === "done" ? p.text : st === "error" ? p.red : p.dim;
+        plugRows.push(`${phaseGlyphNerv(st, p)} ${paint(ph.toUpperCase(), textHex, undefined, st === "active")}`);
+      }
+    }
+    body.push(blank());
+    for (const r of renderCard("◢ ENTRY PLUG · FORGE", hasActivePhase ? p.orange : p.violet, plugRows, innerWidth)) {
+      body.push(line(r));
+    }
+  }
+
+  // Card C: TAREAS / SUBAGENTES (shown when subagents exist)
+  if (state.subagents.length > 0) {
+    const runningCount = state.subagents.filter((s) => s.status === "running" || s.status === "stopping").length;
+    const taskTitle = runningCount > 0 ? `◌ TAREAS · ${runningCount} corriendo` : "◌ TAREAS";
+    const taskRows: string[] = [];
     for (const sub of state.subagents) {
       const endTs = sub.endedAt ?? now;
       const dur = formatDuration(Math.max(0, endTs - sub.startedAt));
       const tag = subagentStatusTag(sub.status);
-      const rightMeta = `${safeFg(theme, "dim", tag)} ${safeFg(theme, "muted", dur)}`;
+      const rightMeta = `${paint(tag, p.dim)} ${paint(dur, p.muted)}`;
       const metaWidth = visibleWidth(rightMeta);
-      const nameBudget = Math.max(4, innerWidth - metaWidth - 3);
-      const nameRole = sub.status === "running" ? "toolTitle" : sub.status === "error" ? "error" : "muted";
-      const leftPart = `${subagentGlyph(sub.status, theme)} ${safeFg(theme, nameRole, truncateToWidth(sub.agent, nameBudget))}`;
-      const gap = Math.max(1, innerWidth - visibleWidth(leftPart) - metaWidth);
-      out.push(line(`${leftPart}${" ".repeat(gap)}${rightMeta}`));
+      const nameBudget = Math.max(4, cardInnerW - metaWidth - 3);
+      const nameHex = sub.status === "running" ? p.text : sub.status === "error" ? p.red : p.muted;
+      const leftPart = `${subagentGlyphNerv(sub.status, p, state.frame)} ${paint(truncateToWidth(sub.agent, nameBudget), nameHex, undefined, sub.status === "running")}`;
+      const gap = Math.max(1, cardInnerW - visibleWidth(leftPart) - metaWidth);
+      taskRows.push(`${leftPart}${" ".repeat(gap)}${rightMeta}`);
+    }
+    body.push(blank());
+    for (const r of renderCard(taskTitle, runningCount > 0 ? p.lime : p.purple, taskRows, innerWidth)) {
+      body.push(line(r));
     }
   }
 
-  // Recent tools block
-  out.push(blank());
-  out.push(section("TOOLS"));
-  if (state.tools.length === 0) {
-    out.push(line(safeFg(theme, "dim", "· sin tools")));
+  // Card D: ACTIVIDAD (live status + recent tools + unverified + PATTERN BLUE)
+  const actRows: string[] = [];
+  const runningTool = state.tools.find((t) => t.state === "running");
+  if (runningTool) {
+    const elapsed = runningTool.startedAt != null ? ` ${formatDuration(Math.max(0, now - runningTool.startedAt))}` : "";
+    const budget = Math.max(4, cardInnerW - 2 - elapsed.length);
+    actRows.push(
+      `${paint("▶ ", p.lime, undefined, true)}${paint(truncateToWidth(runningTool.label, budget), p.text, undefined, true)}${elapsed ? paint(elapsed, p.muted) : ""}`,
+    );
+  } else if (state.working) {
+    const elapsed = state.turnStartedAt != null ? ` ${formatDuration(Math.max(0, now - state.turnStartedAt))}` : "";
+    actRows.push(`${paint(`${SPIN_FRAMES[state.frame % SPIN_FRAMES.length]} pensando`, p.purple, undefined, true)}${elapsed ? paint(elapsed, p.muted) : ""}`);
   } else {
-    for (const tool of state.tools) {
-      const labelRole = tool.state === "running" ? "toolTitle" : tool.state === "error" ? "error" : "muted";
-      out.push(line(`${toolGlyph(tool.state, theme)} ${safeFg(theme, labelRole, tool.label)}`));
-    }
+    actRows.push(paint("◎ esperando tu próxima orden", p.muted));
   }
 
-  // Fill or clamp to terminal rows so the left rail border runs cleanly to the bottom.
-  const targetRows = options.rows;
-  if (typeof targetRows === "number" && Number.isFinite(targetRows) && targetRows > 0) {
-    const maxRows = Math.floor(targetRows);
-    if (out.length > maxRows) {
-      return out.slice(0, maxRows);
-    }
-    while (out.length < maxRows) {
-      out.push(blank());
-    }
+  const recentTools = state.tools.filter((t) => t !== runningTool).slice(0, runningTool ? 3 : 4);
+  for (const tool of recentTools) {
+    const textHex = tool.state === "error" ? p.red : p.muted;
+    actRows.push(`${toolGlyphNerv(tool.state, p)} ${paint(truncateToWidth(tool.label, Math.max(4, cardInnerW - 2)), textHex)}`);
   }
 
-  return out;
+  if (state.unverified.length > 0) {
+    const n = state.unverified.length;
+    actRows.push(paint(`⚠ ${n} archivo${n > 1 ? "s" : ""} sin verificar`, p.amber, undefined, true));
+  } else if (!runningTool && !state.working) {
+    actRows.push(paint("✔ cambios verificados", p.lime));
+  }
+
+  if (state.patternBlue) {
+    actRows.push(
+      `${paint(blink ? "◆ PATTERN BLUE" : "◇ PATTERN BLUE", p.orange, undefined, true)}${paint(` · ${state.patternBlue.count}× ${state.patternBlue.tool}`, p.orange)}`,
+    );
+  }
+
+  body.push(blank());
+  for (const r of renderCard("▶ ACTIVIDAD", hasPatternBlue ? p.orange : p.violet, actRows, innerWidth)) {
+    body.push(line(r));
+  }
+
+  // Card E: GIT
+  const gitRows: string[] = [];
+  if (state.branch) {
+    const dirtyTag =
+      typeof state.dirtyCount === "number" && state.dirtyCount > 0
+        ? ` ${paint(`●${state.dirtyCount}`, p.amber)}`
+        : state.dirtyCount === 0
+          ? ` ${paint("✔ limpio", p.lime)}`
+          : "";
+    const branchBudget = Math.max(4, cardInnerW - 2 - visibleWidth(dirtyTag));
+    gitRows.push(`${paint("⎇ ", p.lime)}${paint(truncateToWidth(state.branch, branchBudget), p.text)}${dirtyTag}`);
+  } else {
+    gitRows.push(paint("sin rama", p.dim));
+  }
+  body.push(blank());
+  for (const r of renderCard("⎇ GIT", p.violet, gitRows, innerWidth)) {
+    body.push(line(r));
+  }
+
+  // ---- 3. Footer: EFFORT stepped half-block meter + unit tag ----
+  const footer: string[] = [];
+  const lvl = effortLevelIndex(state.thinkingLevel);
+  const hueHex = effortHueHex(lvl, p);
+  const hot = lvl === 5 && blink;
+  const effName = lvl > 0 ? EFFORT_LEVELS[lvl - 1].label : (state.thinkingLevel || "OFF").toUpperCase();
+
+  if (innerWidth >= 35) {
+    const chips = NERV_THEME_IDS.map((id) => {
+      const lbl = NERV_THEMES[id].label;
+      return id === state.nervTheme
+        ? paint(lbl, p.text, p.tabBg, true)
+        : paint(lbl, p.dim, p.chipDim);
+    }).join(" ");
+    footer.push(line(`${paint("◈ ", p.purple)}${chips}`));
+  }
+
+  footer.push(line(paint("─".repeat(innerWidth), p.dim)));
+
+  const leftEff = `${paint(hot ? "◈ " : "◆ ", hueHex)}${paint("EFFORT ", p.muted, undefined, true)}${
+    lvl > 0
+      ? paint(` ${effName} `, p.ink, hot ? p.pink : hueHex, true)
+      : paint(` ${effName} `, p.dim, p.chipDim)
+  }`;
+  const rightEff =
+    lvl === 5
+      ? `${paint("▰".repeat(5), hueHex)}${paint(" MAX", hueHex, undefined, true)}`
+      : `${paint("▰".repeat(lvl), hueHex)}${paint("▱".repeat(5 - lvl), p.dim)}${paint(` ${lvl}/5`, p.dim)}`;
+  const effGap = innerWidth - visibleWidth(leftEff) - visibleWidth(rightEff);
+  footer.push(line(effGap >= 1 ? `${leftEff}${" ".repeat(effGap)}${rightEff}` : leftEff));
+
+  if (innerWidth >= 24 && (!targetRows || targetRows >= 20)) {
+    for (const mline of renderEffortMeter(innerWidth, lvl, rgb, state.frame, isBusy)) {
+      footer.push(line(mline));
+    }
+    const { segW, step } = effortGeom(innerWidth);
+    let labels = " ";
+    for (let i = 0; i < EFFORT_LEVELS.length; i++) {
+      const short = EFFORT_LEVELS[i].short;
+      const cellW = i === 4 ? Math.max(segW, short.length) : step;
+      const padL = Math.max(0, Math.floor((Math.min(segW, cellW) - short.length) / 2));
+      const formatted = `${" ".repeat(padL)}${short}`.padEnd(cellW, " ").slice(0, cellW);
+      labels += paint(formatted, i === lvl - 1 ? effortHueHex(lvl, p) : p.dim, undefined, i === lvl - 1);
+    }
+    footer.push(line(labels));
+  }
+
+  // ---- 4. Compose header + body + bottom-docked EFFORT footer ----
+  if (!targetRows) {
+    return [...header, ...body, blank(), ...footer];
+  }
+
+  if (targetRows <= header.length) {
+    return header.slice(0, targetRows);
+  }
+
+  // Keep footer pinned at bottom when there is enough height for header + at least the sync card + footer.
+  const canDockFooter = targetRows >= header.length + footer.length + 6;
+  if (!canDockFooter) {
+    const combined = [...header, ...body];
+    if (combined.length >= targetRows) return combined.slice(0, targetRows);
+    while (combined.length < targetRows) combined.push(blank());
+    return combined;
+  }
+
+  const bodyBudget = targetRows - header.length - footer.length;
+  const fittedBody = body.length > bodyBudget ? body.slice(0, bodyBudget) : [...body];
+  while (fittedBody.length < bodyBudget) {
+    fittedBody.push(blank());
+  }
+  return [...header, ...fittedBody, ...footer];
 }
 
-async function defaultReadGitBranch(cwdHint: string | undefined): Promise<string | undefined> {
+export function parseGitPorcelainStatus(stdout: string): GitStatusInfo {
+  const lines = stdout.split(/\r?\n/).filter(Boolean);
+  let branch: string | undefined;
+  let dirtyCount = 0;
+  for (const raw of lines) {
+    if (raw.startsWith("## ")) {
+      const rest = raw.slice(3).trim();
+      const headPart = rest.split("...")[0]?.trim() ?? "";
+      if (headPart.startsWith("No commits yet on ")) {
+        branch = headPart.slice("No commits yet on ".length).trim() || undefined;
+      } else if (headPart && !headPart.startsWith("HEAD (no branch)")) {
+        branch = headPart.split(/\s+/)[0] || undefined;
+      } else {
+        branch = "HEAD";
+      }
+      continue;
+    }
+    dirtyCount += 1;
+  }
+  return { branch, dirtyCount };
+}
+
+async function defaultReadGitStatus(cwdHint: string | undefined): Promise<GitStatusInfo | undefined> {
   const cwd = cwdHint || process.cwd();
   if (!cwd) return undefined;
   try {
-    const { stdout } = await execAsync("git rev-parse --abbrev-ref HEAD", {
+    const { stdout } = await execAsync("git status --porcelain --branch", {
       cwd,
       timeout: 1500,
       windowsHide: true,
     });
-    return stdout.trim() || undefined;
+    return parseGitPorcelainStatus(stdout);
   } catch {
     return undefined;
   }
@@ -921,19 +1604,33 @@ function hasRunningSubagent(state: RailState): boolean {
   return state.subagents.some((s) => s.status === "running" || s.status === "stopping");
 }
 
+function isEditToolName(toolName: string): boolean {
+  return /^(edit|write|multiedit|notebookedit)$/i.test(toolName);
+}
+
 export default function register(pi?: PiAPI, options: RegisterOptions = {}): void {
   if (!pi || typeof pi.on !== "function") return;
 
   const env = options.env ?? process.env;
   const configPath = options.configPath ?? railConfigPath(env);
+  const sharedThemePath = options.nervStateThemePath ?? nervSharedThemePath(env);
   const now = options.now ?? (() => Date.now());
-  const readGitBranch = options.readGitBranch ?? defaultReadGitBranch;
+  const readGitStatus =
+    options.readGitStatus ??
+    (options.readGitBranch
+      ? async (cwd: string | undefined): Promise<GitStatusInfo | undefined> => {
+          const branch = await options.readGitBranch!(cwd);
+          return branch ? { branch } : undefined;
+        }
+      : defaultReadGitStatus);
   const subagentTickMs = typeof options.subagentTickMs === "number" && options.subagentTickMs > 0 ? options.subagentTickMs : 1000;
 
   const state = createRailState();
   const usageTracker = createUsageTracker();
   let config: RailConfig = readRailConfig(configPath);
   let enabled = resolveInitialEnabled(config, env);
+  let animEnabled = resolveAnimEnabled(config, env);
+  state.nervTheme = resolveNervTheme(config, env, sharedThemePath);
 
   let runtime: PiTuiRuntime | undefined = options.tuiRuntime;
   const runtimePromise: Promise<PiTuiRuntime | undefined> = runtime
@@ -963,11 +1660,13 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     | { width: number; rows: number | undefined; version: number; secBucket: number | undefined; lines: string[] }
     | undefined;
 
+  const shouldTick = (): boolean => hasRunningSubagent(state) || (animEnabled && state.working);
+
   const sidebarComponent: ComponentLike = {
     render(width: number): readonly string[] {
       const rows = capturedTui?.terminal?.rows;
       const currentNow = now();
-      const secBucket = hasRunningSubagent(state) ? Math.floor(currentNow / 1000) : undefined;
+      const secBucket = shouldTick() ? Math.floor(currentNow / 1000) : undefined;
       if (
         cache &&
         cache.width === width &&
@@ -1016,16 +1715,17 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
   };
 
   const syncSubagentTicker = (): void => {
-    if (!mounted || !enabled || !hasRunningSubagent(state)) {
+    if (!mounted || !enabled || !shouldTick()) {
       stopSubagentTicker();
       return;
     }
     if (subagentTimer !== undefined) return;
     subagentTimer = setInterval(() => {
-      if (!mounted || !enabled || !hasRunningSubagent(state)) {
+      if (!mounted || !enabled || !shouldTick()) {
         stopSubagentTicker();
         return;
       }
+      if (animEnabled) state.frame += 1;
       requestRepaint();
     }, subagentTickMs);
     subagentTimer.unref?.();
@@ -1087,8 +1787,6 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           capturedTui.setLayoutRoot(target);
         }
       } else {
-        // Another extension wrapped our HStack; hide our column via `visible`
-        // without replacing the outer wrapper.
         stateVersion += 1;
         cache = undefined;
         capturedTui.requestRender();
@@ -1197,10 +1895,13 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
   const refreshGit = (cwd: string | undefined): void => {
     if (gitInFlight) return;
     gitInFlight = true;
-    void readGitBranch(cwd)
-      .then((branch) => {
-        if (branch !== state.branch) {
-          state.branch = branch;
+    void readGitStatus(cwd)
+      .then((info) => {
+        const nextBranch = info?.branch;
+        const nextDirty = info?.dirtyCount;
+        if (nextBranch !== state.branch || nextDirty !== state.dirtyCount) {
+          state.branch = nextBranch;
+          state.dirtyCount = nextDirty;
           requestRepaint();
         }
       })
@@ -1218,12 +1919,17 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     state.costUsd = 0;
     state.ctxTokens = undefined;
     state.ctxPercent = undefined;
+    state.working = false;
+    state.turnStartedAt = undefined;
+    state.unverified = [];
+    state.patternBlue = undefined;
+    state.lastErrorTool = undefined;
+    state.consecutiveErrors = 0;
     state.subagents = [];
     state.tools = [];
     resetPhases(state);
   };
 
-  // Subscribe to pi-subagents lifecycle events on pi.events when available.
   const busEvents = [
     "subagent:async-started",
     "subagent:async-complete",
@@ -1257,7 +1963,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
   };
 
   pi.registerCommand?.("rail", {
-    description: "Prende o apaga la barra lateral derecha (/rail on|off|toggle|herdr on|off).",
+    description: "Barra lateral NERV (/rail on|off|toggle|tema eva01|eva00|eva02|eva08|mark06|auto|anim on|off|herdr on|off).",
     handler: async (args, ctx) => {
       activeCtx = ctx;
       const parts = (args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -1272,8 +1978,8 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
         persistWithNotice(
           ctx,
           ok
-            ? "ZERO rail activada (se oculta automáticamente con menos de 110 cols)."
-            : "Preferencia guardada (on), pero ZERO rail requiere modo fullscreen.",
+            ? `NERV rail (${NERV_THEMES[state.nervTheme].label}) activada (se oculta con < ${MIN_TERMINAL_WIDTH} cols).`
+            : "Preferencia guardada (on), pero NERV rail requiere modo fullscreen.",
           ok ? "info" : "warning",
         );
         return;
@@ -1283,7 +1989,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
         enabled = false;
         config = { ...config, enabled: false };
         unmount(ctx);
-        persistWithNotice(ctx, "ZERO rail desactivada.");
+        persistWithNotice(ctx, "NERV rail desactivada.");
         return;
       }
 
@@ -1296,13 +2002,54 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           requestRepaint();
           persistWithNotice(
             ctx,
-            ok ? "ZERO rail activada." : "ZERO rail guardada como activa (requiere fullscreen).",
+            ok ? `NERV rail (${NERV_THEMES[state.nervTheme].label}) activada.` : "NERV rail guardada como activa (requiere fullscreen).",
             ok ? "info" : "warning",
           );
         } else {
           unmount(ctx);
-          persistWithNotice(ctx, "ZERO rail desactivada.");
+          persistWithNotice(ctx, "NERV rail desactivada.");
         }
+        return;
+      }
+
+      if (sub === "tema" || sub === "theme") {
+        const choice = parts[1] ?? "";
+        if (!choice) {
+          ctx.ui?.notify?.(
+            `Unidad NERV activa: ${NERV_THEMES[state.nervTheme].label} (${state.nervTheme}). Disponibles: ${NERV_THEME_IDS.join(" | ")} | auto`,
+            "info",
+          );
+          return;
+        }
+        if (choice === "auto") {
+          config = { ...config, theme: "auto" };
+          state.nervTheme = resolveNervTheme(config, env, sharedThemePath);
+          requestRepaint();
+          persistWithNotice(ctx, `NERV rail tema: auto (${NERV_THEMES[state.nervTheme].label}).`);
+          return;
+        }
+        if (!isNervThemeId(choice)) {
+          ctx.ui?.notify?.(`Unidad desconocida "${choice}". Usá: ${NERV_THEME_IDS.join(" | ")} | auto`, "warning");
+          return;
+        }
+        config = { ...config, theme: choice };
+        state.nervTheme = choice;
+        requestRepaint();
+        persistWithNotice(ctx, `NERV rail unidad: ${NERV_THEMES[choice].label}.`);
+        return;
+      }
+
+      if (sub === "anim") {
+        const flag = parseBoolFlag(parts[1]);
+        if (flag === undefined) {
+          ctx.ui?.notify?.(`Animación NERV: ${animEnabled ? "on" : "off"}. Uso: /rail anim on|off`, "info");
+          return;
+        }
+        animEnabled = flag;
+        config = { ...config, anim: flag };
+        syncSubagentTicker();
+        requestRepaint();
+        persistWithNotice(ctx, `Animación NERV: ${flag ? "on" : "off"}.`);
         return;
       }
 
@@ -1319,7 +2066,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
         if (flag && env.HERDR_PANE_ID) {
           enabled = false;
           unmount(ctx);
-          persistWithNotice(ctx, "Auto-apagado en Herdr activado; ZERO rail ocultada en esta sesión.");
+          persistWithNotice(ctx, "Auto-apagado en Herdr activado; NERV rail ocultada en esta sesión.");
         } else if (!flag && env.HERDR_PANE_ID && config.enabled && !enabled) {
           enabled = true;
           syncMetrics(ctx);
@@ -1327,7 +2074,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           requestRepaint();
           persistWithNotice(
             ctx,
-            ok ? "Auto-apagado en Herdr desactivado; ZERO rail activada." : "Auto-apagado en Herdr: off (requiere fullscreen).",
+            ok ? "Auto-apagado en Herdr desactivado; NERV rail activada." : "Auto-apagado en Herdr: off (requiere fullscreen).",
             ok ? "info" : "warning",
           );
         } else {
@@ -1346,7 +2093,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
           : "";
       const modeNote = !isMountedNow && enabled ? " (inactiva: requiere fullscreen)" : "";
       ctx.ui?.notify?.(
-        `ZERO rail: ${enabled ? "on" : "off"}${narrowNote}${modeNote} · herdr auto-off: ${config.autoOffInHerdr ? "on" : "off"}\nUso: /rail on|off|toggle|herdr on|off`,
+        `NERV rail: ${enabled ? "on" : "off"}${narrowNote}${modeNote} · unidad: ${NERV_THEMES[state.nervTheme].label} · anim: ${animEnabled ? "on" : "off"} · herdr auto-off: ${config.autoOffInHerdr ? "on" : "off"}\nUso: /rail on|off|toggle|tema <eva01|eva00|eva02|eva08|mark06|auto>|anim on|off|herdr on|off`,
         "info",
       );
     },
@@ -1356,7 +2103,9 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     activeCtx = ctx;
     config = readRailConfig(configPath);
     enabled = resolveInitialEnabled(config, env);
+    animEnabled = resolveAnimEnabled(config, env);
     resetSessionData();
+    state.nervTheme = resolveNervTheme(config, env, sharedThemePath);
     syncMetrics(ctx);
     if (enabled) {
       await mount(ctx);
@@ -1405,6 +2154,15 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     if (changed) requestRepaint();
   });
 
+  pi.on("agent_start", (_event, ctx) => {
+    activeCtx = ctx;
+    ensureMounted(ctx);
+    state.working = true;
+    state.turnStartedAt = now();
+    syncSubagentTicker();
+    requestRepaint();
+  });
+
   pi.on("tool_execution_start", (event, ctx) => {
     activeCtx = ctx;
     ensureMounted(ctx);
@@ -1430,20 +2188,50 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
       name: toolName,
       label: toolLabel(toolName, e.args),
       state: "running",
+      startedAt: now(),
     });
     requestRepaint();
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
     activeCtx = ctx;
-    const e = event as { toolCallId?: string; toolName?: string; isError?: boolean };
+    const e = event as { toolCallId?: string; toolName?: string; isError?: boolean; args?: unknown };
     const id = e.toolCallId ?? "";
+    const toolName = e.toolName ?? "tool";
     const failed = Boolean(e.isError);
 
     const idx = state.tools.findIndex((tool) => tool.id === id);
     if (idx >= 0) state.tools[idx].state = failed ? "error" : "ok";
 
-    if (e.toolName === "subagent") {
+    if (failed) {
+      if (state.lastErrorTool === toolName) {
+        state.consecutiveErrors += 1;
+      } else {
+        state.lastErrorTool = toolName;
+        state.consecutiveErrors = 1;
+      }
+      if (state.consecutiveErrors >= 3) {
+        state.patternBlue = { tool: toolName, count: state.consecutiveErrors };
+      }
+    } else {
+      if (state.lastErrorTool === toolName) {
+        state.lastErrorTool = undefined;
+        state.consecutiveErrors = 0;
+        state.patternBlue = undefined;
+      }
+      if (isEditToolName(toolName)) {
+        const pathArg =
+          e.args && typeof e.args === "object" ? String((e.args as Record<string, unknown>).path ?? "") : "";
+        const label = pathArg ? basename(pathArg) : (idx >= 0 ? state.tools[idx].label : toolName);
+        if (label && !state.unverified.includes(label)) {
+          state.unverified.push(label);
+        }
+      } else if (toolName === "bash") {
+        state.unverified = [];
+      }
+    }
+
+    if (toolName === "subagent") {
       updateSubagentStatus(state, id, failed ? "error" : "done", now());
       const hasRunningBusSubagent = state.subagents.some(
         (s) => s.source === "bus" && (s.status === "running" || s.status === "stopping"),
@@ -1457,7 +2245,7 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     syncMetrics(ctx);
     requestRepaint();
 
-    if (e.toolName === "bash" || e.toolName === "edit" || e.toolName === "write" || e.toolName === "subagent") {
+    if (toolName === "bash" || isEditToolName(toolName) || toolName === "subagent") {
       refreshGit(ctx?.cwd);
     }
   });
@@ -1471,6 +2259,8 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
   pi.on("agent_end", (_event, ctx) => {
     activeCtx = ctx;
     ensureMounted(ctx);
+    state.working = false;
+    state.turnStartedAt = undefined;
     syncMetrics(ctx);
     syncSubagentTicker();
     requestRepaint();
@@ -1488,9 +2278,6 @@ export default function register(pi?: PiAPI, options: RegisterOptions = {}): voi
     activeCtx = ctx;
     stopSubagentTicker();
     const reason = (event as { reason?: string } | undefined)?.reason;
-    // Restore original layout on final quit (or unknown reason); keep the
-    // marked HStack across reload/new/resume/fork so the next session_start
-    // replaces it in one step without flashing full-width.
     if (!reason || reason === "quit") {
       unmount(ctx);
     }

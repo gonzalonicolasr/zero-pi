@@ -5,22 +5,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import register, {
+  BATTERY_ALERT_AT,
   DEFAULT_RAIL_WIDTH,
   MIN_TERMINAL_WIDTH,
+  NERV_THEMES,
   RAIL_ROOT_MARKER,
   applySubagentBusEvent,
   createRailState,
   createUsageTracker,
+  effortLevelIndex,
   finishActivePhase,
   formatDuration,
   formatTokens,
   formatUsd,
   isForgeInput,
   markPhaseActive,
+  parseGitPorcelainStatus,
   phaseFromSubagentArgs,
   readRailConfig,
   renderRail,
   resolveInitialEnabled,
+  resolveNervTheme,
   shortModel,
   subagentNameFromArgs,
   toolLabel,
@@ -323,8 +328,8 @@ test("renderRail fits every width cleanly and draws a continuous left border", (
   };
 
   for (const width of [20, 26, 30, DEFAULT_RAIL_WIDTH, 42]) {
-    const lines = renderRail(state, width, { theme, rows: 30, now: 22_000 });
-    assert.equal(lines.length, 30, `altura fija para width=${width}`);
+    const lines = renderRail(state, width, { theme, rows: 36, now: 22_000 });
+    assert.equal(lines.length, 36, `altura fija para width=${width}`);
     for (const line of lines) {
       assert.equal(visibleWidth(line), width, `width=${width}: línea midió ${visibleWidth(line)}`);
       assert.ok(stripAnsi(line).startsWith("│"), `falta divisor izquierdo: ${JSON.stringify(stripAnsi(line))}`);
@@ -332,27 +337,36 @@ test("renderRail fits every width cleanly and draws a continuous left border", (
   }
 
   const plain = stripAnsi(renderRail(state, DEFAULT_RAIL_WIDTH, { theme, now: 22_000 }).join("\n"));
-  assert.match(plain, /ZERO rail/);
-  assert.match(plain, /SESIÓN/);
-  assert.match(plain, /high/);
+  assert.match(plain, /NERV/);
+  assert.match(plain, /ネルフ/);
+  assert.match(plain, /MELCHIOR·1/);
+  assert.match(plain, /BALTHASAR·2/);
+  assert.match(plain, /CASPER·3/);
+  assert.match(plain, /SINCRONIZACIÓN/);
+  assert.match(plain, /PILOT/);
+  assert.match(plain, /SYNC/);
+  assert.match(plain, /HIGH/);
   assert.match(plain, /32%/);
   assert.match(plain, /\$0\.42/);
-  assert.match(plain, /FORGE/);
-  assert.match(plain, /▸ build/);
-  assert.match(plain, /SUBAGENTES \(1\)/);
+  assert.match(plain, /ENTRY PLUG · FORGE/);
+  assert.match(plain, /▸ BUILD/);
+  assert.match(plain, /TAREAS · 1 corriendo/);
   assert.match(plain, /zero-build/);
   assert.match(plain, /12s/);
-  assert.match(plain, /TOOLS/);
+  assert.match(plain, /ACTIVIDAD/);
   assert.match(plain, /read zero-rail\.ts/);
   assert.match(plain, /GIT/);
+  assert.match(plain, /EFFORT/);
 });
 
-test("renderRail omits FORGE block when inactive and degrades safely on tiny widths and short heights", () => {
+test("renderRail omits ENTRY PLUG block when inactive and degrades safely on tiny widths and short heights", () => {
   const state = createRailState();
   state.model = "gemini-4-neon";
   const plain = stripAnsi(renderRail(state, DEFAULT_RAIL_WIDTH).join("\n"));
-  assert.doesNotMatch(plain, /FORGE/);
+  assert.doesNotMatch(plain, /ENTRY PLUG/);
   assert.match(plain, /gemini-4-neon/);
+  assert.match(plain, /esperando tu próxima orden/);
+  assert.match(plain, /cambios verificados/);
 
   for (const width of [0, 1, 4, 10]) {
     const lines = renderRail(state, width);
@@ -511,7 +525,7 @@ test("reloading extension unwraps existing zero-rail HStack instead of nesting",
 });
 
 test("events update model, thinking, usage, forge phases, subagents, tools, and git branch", async () => {
-  const h = createHarness({ isViewport: true, columns: 150, rows: 30, branch: "feat/rail" });
+  const h = createHarness({ isViewport: true, columns: 150, rows: 42, branch: "feat/rail" });
   try {
     await h.handlers.get("session_start")!({}, h.ctx);
     // Let async git branch resolve.
@@ -547,19 +561,19 @@ test("events update model, thinking, usage, forge phases, subagents, tools, and 
     // While async subagent is still running, phase stays active and subagent is NOT duplicated.
     const duringText = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
     assert.match(duringText, /gemini-4-neon/);
-    assert.match(duringText, /medium/);
+    assert.match(duringText, /MEDIUM/);
     assert.match(duringText, /\$0\.12/);
     assert.match(duringText, /feat\/rail/);
-    assert.match(duringText, /FORGE/);
-    assert.match(duringText, /▸ build/);
-    assert.match(duringText, /SUBAGENTES \(1\)/);
+    assert.match(duringText, /ENTRY PLUG · FORGE/);
+    assert.match(duringText, /▸ BUILD/);
+    assert.match(duringText, /TAREAS · 1 corriendo/);
     assert.match(duringText, /zero-build.*run 10s/);
 
     // Complete async subagent via bus.
     h.advanceClock(5_000);
     h.emitBus("subagent:async-complete", { runId: "run-99", agent: "zero-build", status: "completed" });
     const afterText = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
-    assert.match(afterText, /✓ build/);
+    assert.match(afterText, /✓ BUILD/);
     assert.match(afterText, /zero-build.*ok 15s/);
   } finally {
     h.cleanup();
@@ -903,5 +917,119 @@ test("m4: /rail warns the user when persisting zero-rail.json fails", async () =
     assert.match(notices[0].message, /no pude guardar/i);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// NERV aesthetics: EVA themes, BATERÍA INTERNA, PATTERN BLUE, EFFORT, git
+// ---------------------------------------------------------------------------
+
+test("NERV: battery alert (>=85%), PATTERN BLUE, unverified edits, and EFFORT levels", () => {
+  assert.equal(effortLevelIndex("off"), 0);
+  assert.equal(effortLevelIndex("minimal"), 1);
+  assert.equal(effortLevelIndex("low"), 1);
+  assert.equal(effortLevelIndex("medium"), 2);
+  assert.equal(effortLevelIndex("high"), 3);
+  assert.equal(effortLevelIndex("xhigh"), 4);
+  assert.equal(effortLevelIndex("max"), 5);
+
+  const state = createRailState();
+  state.model = "claude-opus-5-5";
+  state.thinkingLevel = "max";
+  state.ctxPercent = BATTERY_ALERT_AT;
+  state.ctxTokens = 170_000;
+  state.unverified = ["zero-rail.ts"];
+  state.patternBlue = { tool: "bash", count: 3 };
+  state.branch = "main";
+  state.dirtyCount = 2;
+
+  const rendered = renderRail(state, DEFAULT_RAIL_WIDTH, { rows: 40 });
+  assert.equal(rendered.length, 40);
+  for (const row of rendered) {
+    assert.equal(visibleWidth(row), DEFAULT_RAIL_WIDTH);
+  }
+
+  const plain = stripAnsi(rendered.join("\n"));
+  assert.match(plain, /BATERÍA INTERNA/);
+  assert.match(plain, /ACTIVE TIME REMAINING/);
+  assert.match(plain, /否決/);
+  assert.match(plain, /1 archivo sin verificar/);
+  assert.match(plain, /PATTERN BLUE · 3× bash/);
+  assert.match(plain, /●2/);
+  assert.match(plain, /EFFORT/);
+  assert.match(plain, /MAX/);
+});
+
+test("NERV: /rail tema switches and persists EVA unit and reads shared theme.json on auto", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-rail-nerv-theme-"));
+  const sharedPath = join(dir, "theme.json");
+  writeFileSync(sharedPath, JSON.stringify({ id: "eva02" }), "utf8");
+  try {
+    assert.equal(resolveNervTheme({ enabled: true, autoOffInHerdr: false }, {}, sharedPath), "eva02");
+    assert.equal(resolveNervTheme({ enabled: true, autoOffInHerdr: false, theme: "eva08" }, {}, sharedPath), "eva08");
+    assert.equal(resolveNervTheme({ enabled: true, autoOffInHerdr: false, theme: "eva08" }, { ZERO_RAIL_THEME: "mark06" }, sharedPath), "mark06");
+
+    const h = createHarness({ isViewport: true, columns: 140, rows: 36 });
+    try {
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await h.commands.get("rail")!("tema eva02", h.ctx);
+      assert.equal(JSON.parse(readFileSync(h.configPath, "utf8")).theme, "eva02");
+      assert.match(h.notifications.at(-1)!.message, /EVA-02/);
+
+      await h.commands.get("rail")!("tema nope", h.ctx);
+      assert.equal(h.notifications.at(-1)!.level, "warning");
+
+      await h.commands.get("rail")!("anim off", h.ctx);
+      assert.equal(JSON.parse(readFileSync(h.configPath, "utf8")).anim, false);
+    } finally {
+      h.cleanup();
+    }
+
+    for (const id of Object.keys(NERV_THEMES) as Array<keyof typeof NERV_THEMES>) {
+      const st = createRailState();
+      st.nervTheme = id;
+      st.model = "claude-opus-5-5";
+      const lines = renderRail(st, DEFAULT_RAIL_WIDTH, { rows: 34 });
+      assert.equal(lines.length, 34);
+      for (const l of lines) assert.equal(visibleWidth(l), DEFAULT_RAIL_WIDTH);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("NERV: parseGitPorcelainStatus extracts branch and dirty count", () => {
+  assert.deepEqual(parseGitPorcelainStatus("## main...origin/main\n"), { branch: "main", dirtyCount: 0 });
+  assert.deepEqual(
+    parseGitPorcelainStatus("## feat/nerv...origin/feat/nerv [ahead 1]\n M a.ts\n?? b.ts\n"),
+    { branch: "feat/nerv", dirtyCount: 2 },
+  );
+  assert.deepEqual(parseGitPorcelainStatus("## No commits yet on main\n"), { branch: "main", dirtyCount: 0 });
+});
+
+test("NERV: 3 consecutive tool errors trigger PATTERN BLUE and bash success clears unverified edits", async () => {
+  const h = createHarness({ isViewport: true, columns: 140, rows: 42 });
+  try {
+    await h.handlers.get("session_start")!({}, h.ctx);
+    const wrapper = h.tui.layoutRoot as unknown as FakeHStack;
+    const sidebar = wrapper.entries[1].component;
+
+    h.handlers.get("tool_execution_start")!({ toolCallId: "e1", toolName: "edit", args: { path: "/repo/a.ts" } }, h.ctx);
+    h.handlers.get("tool_execution_end")!({ toolCallId: "e1", toolName: "edit", args: { path: "/repo/a.ts" }, isError: false }, h.ctx);
+    assert.match(stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n")), /1 archivo sin verificar/);
+
+    for (let i = 1; i <= 3; i++) {
+      h.handlers.get("tool_execution_start")!({ toolCallId: `b${i}`, toolName: "bash", args: { command: "npm test" } }, h.ctx);
+      h.handlers.get("tool_execution_end")!({ toolCallId: `b${i}`, toolName: "bash", isError: true }, h.ctx);
+    }
+    assert.match(stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n")), /PATTERN BLUE · 3× bash/);
+
+    h.handlers.get("tool_execution_start")!({ toolCallId: "b4", toolName: "bash", args: { command: "npm test" } }, h.ctx);
+    h.handlers.get("tool_execution_end")!({ toolCallId: "b4", toolName: "bash", isError: false }, h.ctx);
+    const afterOk = stripAnsi(sidebar.render(DEFAULT_RAIL_WIDTH).join("\n"));
+    assert.doesNotMatch(afterOk, /PATTERN BLUE/);
+    assert.match(afterOk, /cambios verificados/);
+  } finally {
+    h.cleanup();
   }
 });

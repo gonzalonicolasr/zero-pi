@@ -13,7 +13,7 @@ Every slash command zero-pi registers. The README has the short table.
 | `/zero-validate <slug>` | Validate proposal/spec/design/tasks artifacts, including task schema and per-domain specs. |
 | `/zero-status` | Show each `.sdd/` run's artifact, sync, latest-verdict, and GitHub-link status. |
 | `/zero-hud [compact\|minimal\|full\|ascii\|off\|on\|preview]` | Preview or switch the segmented ZERO footer for this pi session. Default preset: `compact`. |
-| `/rail [on\|off\|toggle\|herdr on\|off]` | Turn the native right sidebar on/off (persisted in `zero-rail.json`) or toggle auto-off when `HERDR_PANE_ID` is set. |
+| `/rail [on\|off\|toggle\|tema <unidad>\|anim on\|off\|herdr on\|off]` | NERV-styled rail; `tema` picks the EVA palette (eva01, eva00, eva02, eva08, mark06, auto) and `anim` the neon animation. Turn the native right sidebar on/off (persisted in `zero-rail.json`) or toggle auto-off when `HERDR_PANE_ID` is set. |
 | `/zero-theme [neon\|sunset\|sdd\|sith\|saiyan\|matrix\|cyberpunk]` | Switch between packaged ZERO theme variants without remembering full `zero-*` names. |
 | `/zero-cost [<runId>\|<slug>]` | Report registered child input/output/cacheRead/cacheWrite and provider-reported USD. Exact UUID selects an execution; slug/default selects a single newest ledger in the current cwd, never sums reused slugs or scans global sessions. |
 | `/zero-checkpoint [<slug>] [--json]` | Save `diff.patch`, `status.txt`, `head.txt`, `meta.json`, and a review-before-running `restore.sh` under `.sdd/<slug>/checkpoints/<id>/`. |

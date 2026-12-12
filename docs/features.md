@@ -25,7 +25,7 @@ Everything zero-pi adds besides the `/forge` pipeline itself.
 | **Pretty input box** | OMP-style prompt chrome with rounded corners, side borders, ZERO chips, and compact keyboard hints. |
 | **Pretty code fences** | Markdown code blocks render as bordered panels with language badges instead of raw ```` ```txt ```` / ```` ```json ```` fence lines. |
 | **Live activity panel** | Shows `/forge` phase progress and recent tool cards above the prompt while work is running. |
-| **Right rail** | Native 34-column right sidebar for pi 1.9.1 fullscreen (`HStack`): model, thinking level, context, cost, `/forge` phases, active subagents with duration, recent tools, and git branch. Auto-hides below 110 cols; toggle with `/rail on\|off`. |
+| **Right rail** | NERV-styled 38-column right sidebar (MAGI header, EVA palettes, EFFORT meter) for pi 1.9.1 fullscreen (`HStack`): model, thinking level, context, cost, `/forge` phases, active subagents with duration, recent tools, and git branch. Auto-hides below 110 cols; toggle with `/rail on\|off`. |
 | **Working-phrase ticker** | Swaps pi's static `Working...` / `Procesando...` for a large pool of context-aware Spanish/ZERO/SDD phrases + spinner. |
 | **Conversation resume** | Writes `.pi/zero-resume.md` on exit — the restore command + a conversation tail. `/zero-resume` writes it now. |
 | **Windows tree-kill** | Aborting a turn kills the whole process tree — no orphaned `claude`. |
