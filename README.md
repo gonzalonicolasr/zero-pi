@@ -160,6 +160,10 @@ Full reference: [docs/configuration.md](./docs/configuration.md).
 - [docs/development.md](./docs/development.md): tests and release checks.
 - [CHANGELOG.md](./CHANGELOG.md) and [TOKEN-EFFICIENCY.md](./TOKEN-EFFICIENCY.md) (historical audit).
 
+## Other projects
+
+I also build **[CeroDots](https://cerodots.com)** — a desktop app (Linux & Windows, beta) for running a team of AI bots on your computer, with an agent terminal, scheduled routines, and phone alerts.
+
 ## License
 
 MIT © Gonzalo Rocca · [github.com/gonzalonicolasr/zero-pi](https://github.com/gonzalonicolasr/zero-pi)
